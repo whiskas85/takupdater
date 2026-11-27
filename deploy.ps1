@@ -21,14 +21,14 @@ $dest = "$RemoteUser@$RemoteHost"
 $files = @("Program.cs", "TakUpdater.csproj", "takupdater.sh", "updateApp.sh", "logo.png", "README.md", "CHANGELOG.md")
 
 Write-Host "==> Copia sorgenti su ${dest}:$RemoteDir" -ForegroundColor Cyan
+# Un solo scp per tutti i file: la password SSH viene chiesta una volta sola.
+$paths = @()
 foreach ($f in $files) {
     $p = Join-Path $LocalDir $f
-    if (Test-Path $p) {
-        Write-Host "    - $f"
-        scp $p "${dest}:$RemoteDir/"
-        if ($LASTEXITCODE -ne 0) { throw "scp fallito per $f" }
-    }
+    if (Test-Path $p) { Write-Host "    - $f"; $paths += $p }
 }
+scp @paths "${dest}:$RemoteDir/"
+if ($LASTEXITCODE -ne 0) { throw "scp fallito" }
 
 Write-Host "==> Pubblicazione + riavvio sul server" -ForegroundColor Cyan
 # -t alloca un TTY: serve a 'sudo' (in updateApp.sh) per chiedere la password.

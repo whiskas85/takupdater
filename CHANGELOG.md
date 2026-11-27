@@ -3,6 +3,13 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.1.1] - 2026-11-27
+
+### Corretto
+- L'app parte anche su server con solo .NET 10 (`RollForward=Major`): prima il servizio
+  andava in crash all'avvio con codice 150 (runtime .NET 8 non trovato).
+- `deploy.ps1` copia tutti i file con un solo `scp` (password SSH chiesta una volta).
+
 ## [2.1.0] - 2026-11-27
 
 ### Aggiunto
