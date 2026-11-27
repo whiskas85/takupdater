@@ -3,6 +3,20 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.2.0] - 2026-11-27
+
+### Modificato
+- Pagina **Prodotti & Plugin** riorganizzata: una scheda per prodotto (ATAK-CIV, WinTAK-CIV,
+  TAKX-CIV) e, dentro, i file raggruppati per versione con i rispettivi prodotti e plugin.
+  La versione più recente è aperta, quelle vecchie sono chiuse e segnalate.
+
+### Aggiunto
+- **Elimina versione**: cancella in un colpo tutti i file di una versione (prodotti e plugin).
+- **Tieni solo l'ultima**: elimina tutte le versioni vecchie di un prodotto.
+- La versione di ogni file è riconosciuta dal nome (es. `...-5.7.0-civ-release.apk`,
+  `...-5.8.0.146.wpk`, cartelle `UAS_Tool_5.8.0/`); i plugin senza versione restano a parte.
+  Le eliminazioni sono riservate (sito sbloccato).
+
 ## [2.1.2] - 2026-11-27
 
 ### Modificato

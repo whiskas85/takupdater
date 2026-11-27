@@ -136,6 +136,7 @@ app.MapGet ("/api/loadout/versions",(string product) => Engine.LoadoutVersionsAs
 app.MapGet ("/api/loadout/download",(HttpContext c, string product, string version) => Engine.LoadoutDownloadSseAsync(c, product, version));
 app.MapGet ("/api/loadout/list",    (string product) => Results.Json(Engine.LoadoutList(product)));
 app.MapPost("/api/loadout/delete",  (LoadoutDelDto dto) => Engine.LoadoutDelete(dto));
+app.MapPost("/api/loadout/delete-version", (LoadoutVerDelDto dto) => Engine.LoadoutDeleteVersion(dto));
 app.MapGet ("/api/loadout/file",    (string product, string name) => Engine.ServeLoadoutFile(product, name));
 app.MapGet ("/api/version",         () => Results.Json(Engine.AppVersionInfo()));
 app.MapGet ("/api/update/check",    (bool? force) => Engine.UpdateCheckAsync(force == true));
@@ -1027,10 +1028,82 @@ static class Engine
             if (!Directory.Exists(d)) return new();
             return new DirectoryInfo(d).GetFiles("*", SearchOption.AllDirectories)
                 .OrderBy(f => f.Name)
-                .Select(f => (object)new { name = Path.GetRelativePath(d, f.FullName).Replace('\\', '/'), size = f.Length })
+                .Select(f =>
+                {
+                    var rel = Path.GetRelativePath(d, f.FullName).Replace('\\', '/');
+                    return (object)new { name = rel, size = f.Length, version = HostVersion(rel, sub != "Plugins") };
+                })
                 .ToList();
         }
         return new { products = Listing("Products"), plugins = Listing("Plugins"), sdk = Listing("SDK") };
+    }
+
+    // Versione del prodotto (ATAK/WinTAK/TAKX "X.Y.Z") a cui appartiene un file, dal suo percorso:
+    //   UAS_Tool_5.8.0/...                         → 5.8.0  (cartella con versione)
+    //   ATAK-Plugin-x-7.0-3b6321b0-5.7.0-civ-...   → 5.7.0  (versione prima di "-civ")
+    //   ATAK-5.8.0.11-716f73b-civ-release.apk      → 5.8.0  (prodotto)
+    //   DataSync-1.2.0.0-5.8.0.146.wpk / takx-...-5.8.0.exe → 5.8.0 (versione prima dell'estensione)
+    // null = non determinabile (es. plugin generici "camera-6.2.2-...apk").
+    static string? HostVersion(string rel, bool isProduct)
+    {
+        rel = rel.Replace('\\', '/');
+        var cut  = rel.LastIndexOf('/');
+        var dir  = cut >= 0 ? rel[..cut] : "";
+        var name = cut >= 0 ? rel[(cut + 1)..] : rel;
+        Match m;
+        if ((m = Regex.Match(dir, @"(?:^|[_\-/ ])(\d+\.\d+\.\d+)(?=[_\-/ ]|$)")).Success) return m.Groups[1].Value;
+        var civ = Regex.Matches(name, @"(\d+\.\d+\.\d+)(?:\.\d+)?-civ", RegexOptions.IgnoreCase);
+        if (civ.Count > 0) return civ[^1].Groups[1].Value;
+        if ((m = Regex.Match(name, @"^(?:ATAK|WinTAK|TAKX)[-_](?:CIV[-_])?(\d+\.\d+\.\d+)", RegexOptions.IgnoreCase)).Success) return m.Groups[1].Value;
+        if ((m = Regex.Match(name, @"(\d+\.\d+\.\d+)(?:\.\d+)?\.(?:wpk|exe|msi|sh|zip|jar)$", RegexOptions.IgnoreCase)).Success) return m.Groups[1].Value;
+        if (isProduct && (m = Regex.Match(name, @"[_\-](\d+\.\d+\.\d+)[_\-.]")).Success) return m.Groups[1].Value;
+        return null;
+    }
+
+    // Elimina tutti i file (prodotti, plugin, SDK) di una versione; con KeepLatest=true
+    // elimina invece tutte le versioni tranne la più recente. I file senza versione restano.
+    public static IResult LoadoutDeleteVersion(LoadoutVerDelDto? dto)
+    {
+        if (!ValidProduct(dto?.Product)) return Results.Json(new { ok = false, error = "Prodotto non valido." });
+        var baseDir = LoadoutDir(dto!.Product!);
+        var subs = new[] { "Products", "Plugins", "SDK" };
+        var files = new List<(FileInfo f, string ver)>();
+        foreach (var sub in subs)
+        {
+            var d = Path.Combine(baseDir, sub);
+            if (!Directory.Exists(d)) continue;
+            foreach (var f in new DirectoryInfo(d).GetFiles("*", SearchOption.AllDirectories))
+                if (HostVersion(Path.GetRelativePath(d, f.FullName), sub != "Plugins") is { } v)
+                    files.Add((f, v));
+        }
+        HashSet<string> targets;
+        if (dto.KeepLatest == true)
+        {
+            var latest = files.Select(x => x.ver).Distinct().OrderByDescending(v => Version.Parse(v)).FirstOrDefault();
+            targets = files.Select(x => x.ver).Where(v => v != latest).ToHashSet();
+        }
+        else
+        {
+            if (string.IsNullOrEmpty(dto.Version) || !Regex.IsMatch(dto.Version, @"^\d+\.\d+\.\d+$"))
+                return Results.Json(new { ok = false, error = "Versione non valida." });
+            targets = new() { dto.Version };
+        }
+        int n = 0; long bytes = 0; var errors = new List<string>();
+        foreach (var (f, _) in files.Where(x => targets.Contains(x.ver)))
+        {
+            try { var len = f.Length; f.Delete(); n++; bytes += len; }
+            catch (Exception ex) { errors.Add($"{f.Name}: {ex.Message}"); }
+        }
+        // Rimuove le cartelle rimaste vuote (es. UAS_Tool_5.7.0/).
+        foreach (var sub in subs)
+        {
+            var d = Path.Combine(baseDir, sub);
+            if (!Directory.Exists(d)) continue;
+            foreach (var dir in Directory.GetDirectories(d, "*", SearchOption.AllDirectories).OrderByDescending(x => x.Length))
+                try { if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
+        }
+        return Results.Json(new { ok = errors.Count == 0, deleted = n, bytes, versions = targets.OrderBy(v => Version.Parse(v)).ToList(),
+                                  error = errors.Count > 0 ? string.Join("; ", errors.Take(5)) : null });
     }
 
     // ── TAKX-CIV: installer per versione (download diretti, niente loadout) ─────────
@@ -2732,6 +2805,26 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   .frow .sz { text-align:right; color:#9aa6b2; font-size:.78rem; }
   .frow .iconbtn { margin:0; text-align:center; }
   .prodsearch { width:100%; max-width:340px; margin:.4rem 0 .2rem; }
+  .prodtools { display:flex; gap:.4rem; align-items:center; flex-wrap:wrap; }
+  .prodtools .prodsearch { flex:1; margin:0; }
+  .prodtools button { margin:0; }
+  .prodtabs { display:flex; gap:.4rem; flex-wrap:wrap; margin:.2rem 0 .7rem; }
+  .prodtab { background:#0f1419; border:1px solid #2a3441; color:#cfe2ff; border-radius:999px; padding:.4rem 1rem; margin:0; font-weight:600; }
+  .prodtab:hover { border-color:#4da3ff; }
+  .prodtab.active { background:#1f6feb; border-color:#1f6feb; color:#fff; }
+  .prodtab .cnt { opacity:.75; font-size:.78em; margin-left:.4rem; font-weight:400; }
+  details.ver { border:1px solid #2a3441; border-radius:10px; margin:.7rem 0; background:#141a22; }
+  details.ver > summary { cursor:pointer; padding:.55rem .8rem; display:flex; align-items:center; gap:.6rem; list-style:none; flex-wrap:wrap; }
+  details.ver > summary::-webkit-details-marker { display:none; }
+  details.ver > summary::before { content:"▸"; color:#9aa6b2; }
+  details.ver[open] > summary::before { content:"▾"; }
+  details.ver .vtitle { font-weight:700; color:#e6edf3; }
+  details.ver .vmeta { color:#9aa6b2; font-size:.82rem; flex:1; }
+  details.ver .vbadge { font-size:.72rem; padding:.1rem .5rem; border-radius:999px; background:#13251a; color:#5ed17a; }
+  details.ver .vbadge.old { background:#2a2212; color:#e3a008; }
+  details.ver .vbadge.none { background:#1c2530; color:#9aa6b2; }
+  details.ver .vdel { margin:0; padding:.25rem .6rem; font-size:.8rem; }
+  details.ver > .vbody { padding:0 .8rem .7rem; }
   .iconbtn { background:transparent; border:0; color:#ff6b6b; cursor:pointer; font-size:1rem; padding:0 .35rem; margin:0 .25rem 0 0; }
   .iconbtn:hover { color:#ff3b3b; }
   .iconbtn.dl { color:#4da3ff; } .iconbtn.dl:hover { color:#8cc4ff; }
@@ -3103,14 +3196,13 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   <div id="pageProd" style="display:none;">
     <div class="card">
       <h2>Prodotti &amp; Plugin scaricati</h2>
-      <input id="prodSearch" class="prodsearch" type="text" placeholder="🔎 Cerca file…">
-      <button id="prodRefresh" class="secondary">Aggiorna elenco</button>
-      <h3 class="prodhdr">ATAK · Products <span class="muted" id="cntAtakProducts"></span></h3>     <div id="prodAtakProducts" class="muted">—</div>
-      <h3 class="prodhdr">ATAK · Plugins <span class="muted" id="cntAtakPlugins"></span></h3>      <div id="prodAtakPlugins" class="muted">—</div>
-      <h3 class="prodhdr">WinTAK · Products <span class="muted" id="cntWintakProducts"></span></h3>   <div id="prodWintakProducts" class="muted">—</div>
-      <h3 class="prodhdr">WinTAK · Plugins <span class="muted" id="cntWintakPlugins"></span></h3>    <div id="prodWintakPlugins" class="muted">—</div>
-      <h3 class="prodhdr">TAKX · Installer <span class="muted" id="cntTakxProducts"></span></h3>   <div id="prodTakxProducts" class="muted">—</div>
-      <h3 class="prodhdr">TAKX · SDK <span class="muted" id="cntTakxSdk"></span></h3>              <div id="prodTakxSdk" class="muted">—</div>
+      <div class="prodtabs" id="prodTabs"></div>
+      <div class="prodtools">
+        <input id="prodSearch" class="prodsearch" type="text" placeholder="🔎 Cerca file…">
+        <button id="prodRefresh" class="secondary">Aggiorna elenco</button>
+        <button id="prodCleanOld" class="stop hidden">🧹 Elimina versioni vecchie</button>
+      </div>
+      <div id="prodBody" class="muted">—</div>
     </div>
   </div>
 
@@ -3834,31 +3926,97 @@ $('takxLoad').onclick = takxVersions;
 $('takxStop').onclick = ()=>{ if(takxEs){ takxEs.close(); takxEs=null; } loadoutStop('takx'); };
 
 // ---- Pagina Prodotti & Plugin (ATAK + WinTAK + TAKX) ----
-let prodData=null, prodFilter='';
+const PRODS=[ {id:'atak-civ', pfx:'atak', label:'ATAK-CIV'},
+              {id:'wintak-civ', pfx:'wintak', label:'WinTAK-CIV'},
+              {id:'takx-civ', pfx:'takx', label:'TAKX-CIV'} ];
+let prodData=null, prodFilter='', prodSel=localStorage.getItem('prodSel')||'atak-civ';
+if(!PRODS.some(p=>p.id===prodSel)) prodSel='atak-civ';
 async function loadProducts(){
-  const a = await (await fetch('api/loadout/list?product=atak-civ')).json();
-  const w = await (await fetch('api/loadout/list?product=wintak-civ')).json();
-  const x = await (await fetch('api/loadout/list?product=takx-civ')).json();
-  prodData={a,w,x}; renderProd();
+  const res = await Promise.all(PRODS.map(p=>fetch('api/loadout/list?product='+p.id).then(r=>r.json()).catch(()=>({}))));
+  prodData={}; PRODS.forEach((p,i)=>prodData[p.id]=res[i]||{}); renderProd();
 }
+function cmpVer(a,b){ const x=a.split('.').map(Number), y=b.split('.').map(Number);
+  for(let i=0;i<3;i++){ if(x[i]!==y[i]) return x[i]-y[i]; } return 0; }
+function prodItems(id){
+  const d=(prodData&&prodData[id])||{};
+  const m=(arr,sub,kind)=>(arr||[]).map(x=>({rel:sub+'/'+x.name, label:x.name, size:x.size, version:x.version||null, kind}));
+  return [].concat(m(d.products,'Products','prod'), m(d.plugins,'Plugins','plug'), m(d.sdk,'SDK','sdk'));
+}
+function prodVersions(id){ return [...new Set(prodItems(id).filter(i=>i.version).map(i=>i.version))].sort(cmpVer).reverse(); }
 function renderProd(){
   if(!prodData) return;
   const f=prodFilter.trim().toLowerCase();
-  const sec=(el,cnt,product,arr,sub)=>{
-    let items=(arr||[]).map(x=>({rel:sub+'/'+x.name, label:x.name, size:x.size}));
-    if(f) items=items.filter(it=>it.label.toLowerCase().includes(f));
-    $(cnt).textContent = items.length ? '('+items.length+')' : '';
-    fileListInto($(el), product, items);
-  };
-  sec('prodAtakProducts','cntAtakProducts','atak-civ', prodData.a.products,'Products');
-  sec('prodAtakPlugins','cntAtakPlugins','atak-civ', prodData.a.plugins,'Plugins');
-  sec('prodWintakProducts','cntWintakProducts','wintak-civ', prodData.w.products,'Products');
-  sec('prodWintakPlugins','cntWintakPlugins','wintak-civ', prodData.w.plugins,'Plugins');
-  sec('prodTakxProducts','cntTakxProducts','takx-civ', prodData.x.products,'Products');
-  sec('prodTakxSdk','cntTakxSdk','takx-civ', prodData.x.sdk,'SDK');
+  const tabs=$('prodTabs'); tabs.innerHTML='';
+  PRODS.forEach(p=>{
+    const b=document.createElement('button'); b.className='prodtab'+(p.id===prodSel?' active':'');
+    b.textContent=p.label; const c=document.createElement('span'); c.className='cnt'; c.textContent=prodItems(p.id).length; b.appendChild(c);
+    b.onclick=()=>{ prodSel=p.id; localStorage.setItem('prodSel',p.id); renderProd(); };
+    tabs.appendChild(b);
+  });
+  const label=PRODS.find(p=>p.id===prodSel).label;
+  const all=prodItems(prodSel);
+  const items=f ? all.filter(it=>it.label.toLowerCase().includes(f)) : all;
+  const vers=prodVersions(prodSel), latest=vers[0];
+  show('prodCleanOld', canModify() && vers.length>1);
+  $('prodCleanOld').textContent='🧹 Tieni solo la '+(latest||'')+' (elimina le versioni vecchie)';
+  const body=$('prodBody'); body.innerHTML=''; body.className='';
+  if(!all.length){ body.className='muted'; body.textContent='Nessun file scaricato per '+label+'.'; return; }
+  if(!items.length){ body.className='muted'; body.textContent='Nessun file corrisponde alla ricerca.'; return; }
+  const groups=vers.map(v=>({v, items:items.filter(i=>i.version===v)}))
+                   .concat([{v:null, items:items.filter(i=>!i.version)}]).filter(g=>g.items.length);
+  groups.forEach(g=>{
+    const det=document.createElement('details'); det.className='ver'; det.open = !!f || g.v===latest || !g.v && vers.length===0;
+    const sum=document.createElement('summary');
+    const size=g.items.reduce((s,i)=>s+i.size,0);
+    const cnt=k=>g.items.filter(i=>i.kind===k).length;
+    const parts=[];
+    if(cnt('prod')) parts.push(cnt('prod')+(prodSel==='takx-civ' ? ' installer' : cnt('prod')===1?' prodotto':' prodotti'));
+    if(cnt('plug')) parts.push(cnt('plug')+' plugin');
+    if(cnt('sdk'))  parts.push(cnt('sdk')+' SDK');
+    const t=document.createElement('span'); t.className='vtitle'; t.textContent=g.v ? label+' '+g.v : 'Senza versione'; sum.appendChild(t);
+    const bd=document.createElement('span');
+    if(!g.v){ bd.className='vbadge none'; bd.textContent='plugin generici'; }
+    else if(g.v===latest){ bd.className='vbadge'; bd.textContent='più recente'; }
+    else { bd.className='vbadge old'; bd.textContent='vecchia'; }
+    sum.appendChild(bd);
+    const meta=document.createElement('span'); meta.className='vmeta';
+    meta.textContent=parts.concat([fmt(size)]).join(' · '); sum.appendChild(meta);
+    if(g.v && canModify()){
+      const del=document.createElement('button'); del.className='stop vdel'; del.textContent='🗑 Elimina versione';
+      del.title='Elimina tutti i file (prodotti e plugin) della versione '+g.v;
+      del.onclick=(e)=>{ e.preventDefault(); e.stopPropagation(); deleteVersion(prodSel, g.v, false); };
+      sum.appendChild(del);
+    }
+    det.appendChild(sum);
+    const vb=document.createElement('div'); vb.className='vbody';
+    const sub=(title, arr)=>{ if(!arr.length) return;
+      const h=document.createElement('h3'); h.className='prodhdr'; h.textContent=title+' ('+arr.length+')'; vb.appendChild(h);
+      const l=document.createElement('div'); vb.appendChild(l); fileListInto(l, prodSel, arr); };
+    sub(prodSel==='takx-civ' ? 'Installer' : 'Prodotti', g.items.filter(i=>i.kind==='prod'));
+    sub('Plugin', g.items.filter(i=>i.kind==='plug'));
+    sub('SDK', g.items.filter(i=>i.kind==='sdk'));
+    det.appendChild(vb); body.appendChild(det);
+  });
+}
+async function deleteVersion(product, version, keepLatest){
+  const p=PRODS.find(x=>x.id===product), vers=prodVersions(product), latest=vers[0];
+  const doomed=prodItems(product).filter(i=> i.version && (keepLatest ? i.version!==latest : i.version===version));
+  if(!doomed.length) return;
+  const size=doomed.reduce((s,i)=>s+i.size,0);
+  const q = keepLatest
+    ? 'Eliminare tutte le versioni di '+p.label+' tranne la '+latest+'?\n('+vers.filter(v=>v!==latest).join(', ')+')'
+    : 'Eliminare la versione '+version+' di '+p.label+'?';
+  if(!confirm(q+'\n\n'+doomed.length+' file, '+fmt(size)+' (prodotti e plugin compresi).\nI file vengono cancellati definitivamente.')) return;
+  const body = keepLatest ? {product, keepLatest:true} : {product, version};
+  const j = await (await fetch('api/loadout/delete-version',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify(body)})).json();
+  if(j.ok) msg('Eliminati '+j.deleted+' file ('+fmt(j.bytes||0)+') di '+p.label+' '+(j.versions||[]).join(', ')+'.','ok');
+  else msg(j.error||'Errore durante l\'eliminazione','err');
+  await loadProducts(); loadExisting(p.pfx, product);
 }
 $('prodSearch').oninput = e=>{ prodFilter=e.target.value; renderProd(); };
 $('prodRefresh').onclick = loadProducts;
+$('prodCleanOld').onclick = ()=>deleteVersion(prodSel, null, true);
 
 // ---- ATAK Onboarding (sezioni lette dalle sottocartelle) ----
 function escHtml(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
@@ -4137,6 +4295,7 @@ record InstalledDto(string? Version, string? Path);
 record AuthDto(string? Password);
 record NameDto(string? Name);
 record LoadoutDelDto(string? Product, string? Name);
+record LoadoutVerDelDto(string? Product, string? Version, bool? KeepLatest);
 record TakConfigDto(string? Url, string? User, string? Pass);
 record TakUserDto(string? Username, string? Password, string[]? Groups);
 record ProtectDto(string? Password, string? Email);
