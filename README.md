@@ -1,4 +1,6 @@
-# TAK.gov Updater v1.2 — Cross Platform
+# TAK.gov Updater — Cross Platform
+
+Versione corrente: vedi `<Version>` in `TakUpdater.csproj` e [CHANGELOG.md](CHANGELOG.md).
 
 Funziona su **Linux (Ubuntu 22.04/24.04)** e **Windows 10/11**.
 Il `.csproj` rileva automaticamente il sistema operativo e scarica
@@ -85,3 +87,31 @@ dotnet run -- --setup-totp --camera 1
 ```
 
 Su Windows la webcam 0 è quasi sempre quella integrata/USB principale.
+
+---
+
+## Versioni e rilascio
+
+La versione dell'app è `<Version>` in `TakUpdater.csproj`; ogni rilascio è un tag git `vX.Y.Z`
+su GitHub. Per pubblicarne una nuova (da Windows):
+
+```powershell
+# 1. aggiungi in CHANGELOG.md la sezione "## [2.2.0] - <data>"
+# 2. poi:
+.\release.ps1 2.2.0
+```
+
+Lo script aggiorna il `.csproj`, compila, fa commit, crea il tag e fa push.
+
+## Aggiornamento automatico dall'app
+
+Scheda **Accesso → Aggiornamento app** (l'intestazione segnala quando c'è una versione nuova):
+
+1. controlla i tag `vX.Y.Z` del repository GitHub (override con `TAK_UPDATE_REPO=utente/repo`);
+2. **Scarica e installa**: scarica i sorgenti del tag, li compila sul server (`dotnet publish`),
+   sostituisce la cartella dell'app (la precedente resta in `<cartella>.bak`) e riavvia il servizio;
+3. se la nuova versione non parte entro ~15 s, viene ripristinata automaticamente la precedente.
+
+Funziona sul server Linux con .NET 8 SDK. Servono i permessi di root (servizio avviato come root,
+oppure password sudo richiesta dall'interfaccia). Se l'app non gira come servizio systemd i file
+vengono sostituiti ma il riavvio va fatto a mano. Log: `~/.takupdater/update/apply.log`.

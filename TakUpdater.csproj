@@ -5,6 +5,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>takupdater</AssemblyName>
+    <!-- Versione dell'app: aggiornala con release.ps1 (crea anche il tag vX.Y.Z) -->
+    <Version>2.1.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

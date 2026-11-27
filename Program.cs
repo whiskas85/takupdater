@@ -11,7 +11,7 @@ using OtpNet;
 using ZXing;
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  TAK.gov Updater v2.0 — app web (Linux / Windows)
+//  TAK.gov Updater — app web (Linux / Windows). Versione: <Version> in TakUpdater.csproj
 //
 //  `dotnet run`             → avvia il server HTTPS (LAN, porta 8770) e apre il browser
 //  `dotnet run -- --no-auth`→ avvia senza login/token (usa quando sei già dietro VPN)
@@ -136,6 +136,9 @@ app.MapGet ("/api/loadout/download",(HttpContext c, string product, string versi
 app.MapGet ("/api/loadout/list",    (string product) => Results.Json(Engine.LoadoutList(product)));
 app.MapPost("/api/loadout/delete",  (LoadoutDelDto dto) => Engine.LoadoutDelete(dto));
 app.MapGet ("/api/loadout/file",    (string product, string name) => Engine.ServeLoadoutFile(product, name));
+app.MapGet ("/api/version",         () => Results.Json(Engine.AppVersionInfo()));
+app.MapGet ("/api/update/check",    (bool? force) => Engine.UpdateCheckAsync(force == true));
+app.MapGet ("/api/update/install",  (HttpContext c) => Engine.UpdateInstallSseAsync(c));
 app.MapGet ("/api/takx/versions",    () => Engine.TakxVersionsAsync());
 app.MapGet ("/api/takx/files",       (string? version) => Engine.TakxFilesAsync(version));
 app.MapGet ("/api/takx/download",    (HttpContext c, string? version, string? file) => Engine.TakxDownloadSseAsync(c, version, file));
@@ -1227,6 +1230,302 @@ static class Engine
         finally { try { if (part is not null && File.Exists(part)) File.Delete(part); } catch { } }
     }
 
+    // ── Aggiornamento dell'app da GitHub ──────────────────────────────────────────
+    // Le versioni sono i tag "vX.Y.Z" del repository (versione dell'app = <Version> del .csproj).
+    // Installazione (solo Linux): scarica i sorgenti del tag, `dotnet publish`, poi uno script
+    // separato (systemd-run, fuori dal cgroup del servizio) sostituisce la cartella dell'app,
+    // riavvia il servizio e, se la nuova versione non parte, ripristina la precedente.
+    public static readonly string AppBuild =
+        System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(Engine).Assembly)
+            ?.InformationalVersion ?? typeof(Engine).Assembly.GetName().Version?.ToString() ?? "0.0.0";
+    public static readonly string AppVersion = AppBuild.Split('+')[0];
+    static string UpdateRepo =>
+        Environment.GetEnvironmentVariable("TAK_UPDATE_REPO") is { Length: > 0 } r ? r : "whiskas85/takupdater";
+    static readonly HttpClient GhHttp = MakeGhClient();
+    static HttpClient MakeGhClient()
+    {
+        var c = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        c.DefaultRequestHeaders.UserAgent.ParseAdd("takupdater/" + AppVersion);
+        return c;
+    }
+
+    record UpdateInfo(string Tag, string Version, string Notes, DateTime CheckedUtc);
+    static UpdateInfo? _latest;
+    static int _updating;
+
+    static Version? ParseSemVer(string? s)
+    {
+        var m = Regex.Match(s ?? "", @"^v?(\d+)\.(\d+)(?:\.(\d+))?$");
+        return m.Success ? new Version(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value),
+                                       m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0) : null;
+    }
+    static bool IsNewer(string latest, string current) =>
+        ParseSemVer(latest) is { } l && (ParseSemVer(current) is not { } c || l > c);
+
+    static async Task<UpdateInfo?> FetchLatestAsync(bool force)
+    {
+        if (!force && _latest is not null && DateTime.UtcNow - _latest.CheckedUtc < TimeSpan.FromMinutes(15)) return _latest;
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{UpdateRepo}/tags?per_page=100");
+        req.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var resp = await GhHttp.SendAsync(req);
+        if (!resp.IsSuccessStatusCode) throw new Exception($"GitHub: HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var best = doc.RootElement.EnumerateArray()
+            .Select(t => t.GetProperty("name").GetString() ?? "")
+            .Select(n => (tag: n, ver: ParseSemVer(n)))
+            .Where(x => x.ver is not null)
+            .OrderByDescending(x => x.ver)
+            .FirstOrDefault();
+        if (best.ver is null) { _latest = null; return null; }
+        var ver = $"{best.ver.Major}.{best.ver.Minor}.{best.ver.Build}";
+        _latest = new UpdateInfo(best.tag, ver, await FetchNotesAsync(best.tag, ver), DateTime.UtcNow);
+        return _latest;
+    }
+
+    // Note di versione: sezione "## [X.Y.Z]" del CHANGELOG.md di quel tag.
+    static async Task<string> FetchNotesAsync(string tag, string ver)
+    {
+        try
+        {
+            var md = await GhHttp.GetStringAsync($"https://raw.githubusercontent.com/{UpdateRepo}/{tag}/CHANGELOG.md");
+            var sb = new StringBuilder(); var inSec = false;
+            foreach (var line in md.Replace("\r", "").Split('\n'))
+            {
+                if (line.StartsWith("## "))
+                {
+                    if (inSec) break;
+                    inSec = Regex.IsMatch(line, @"^##\s*\[?v?" + Regex.Escape(ver) + @"\]?(\s|$)");
+                    continue;
+                }
+                if (inSec) sb.AppendLine(line);
+            }
+            return sb.ToString().Trim();
+        }
+        catch { return ""; }
+    }
+
+    static string? FindDotnet()
+    {
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            if (dir.Length == 0) continue;
+            var p = Path.Combine(dir, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
+            if (File.Exists(p)) return p;
+        }
+        foreach (var p in new[] { "/usr/bin/dotnet", "/usr/share/dotnet/dotnet", "/usr/lib/dotnet/dotnet",
+                                  "/snap/bin/dotnet", Path.Combine(UserHome(), ".dotnet", "dotnet") })
+            if (File.Exists(p)) return p;
+        return null;
+    }
+
+    // Nome dell'unità systemd che esegue l'app (null se non avviata come servizio).
+    static string? SystemdUnit()
+    {
+        if (!OperatingSystem.IsLinux() || string.IsNullOrEmpty(Environment.GetEnvironmentVariable("INVOCATION_ID"))) return null;
+        try
+        {
+            foreach (var l in File.ReadAllLines("/proc/self/cgroup"))
+            {
+                var m = Regex.Match(l, @"/([A-Za-z0-9@_.\-]+)\.service$");
+                if (m.Success) return m.Groups[1].Value;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static string InstallDir() => Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+
+    static string? InstallBlocker()
+    {
+        if (!OperatingSystem.IsLinux()) return "Installazione automatica disponibile solo sul server Linux (da Windows usa deploy.ps1).";
+        if (FindDotnet() is null) return "SDK .NET 8 non trovato sul server (serve per compilare la nuova versione).";
+        if (!File.Exists(Path.Combine(InstallDir(), "takupdater.dll"))) return $"Cartella dell'app non riconosciuta: {InstallDir()}";
+        return null;
+    }
+
+    public static object AppVersionInfo() => new { version = AppVersion, build = AppBuild };
+
+    public static async Task<IResult> UpdateCheckAsync(bool force)
+    {
+        var blocker = InstallBlocker();
+        var unit    = SystemdUnit();
+        var common  = new
+        {
+            current = AppVersion, build = AppBuild, repo = UpdateRepo,
+            canInstall = blocker is null, reason = blocker,
+            mode = unit is null ? "manuale" : $"servizio systemd «{unit}»",
+            running = _updating == 1,
+        };
+        try
+        {
+            var info = await FetchLatestAsync(force);
+            if (info is null)
+                return Results.Json(new { common.current, common.build, common.repo, common.canInstall, common.reason, common.mode, common.running,
+                                          available = false, error = $"Nessuna versione (tag vX.Y.Z) pubblicata su github.com/{UpdateRepo}." });
+            return Results.Json(new
+            {
+                common.current, common.build, common.repo, common.canInstall, common.reason, common.mode, common.running,
+                latest = info.Version, tag = info.Tag, notes = info.Notes,
+                url = $"https://github.com/{UpdateRepo}/tree/{info.Tag}",
+                available = IsNewer(info.Version, AppVersion),
+            });
+        }
+        catch (Exception ex)
+        {
+            return Results.Json(new { common.current, common.build, common.repo, common.canInstall, common.reason, common.mode, common.running,
+                                      available = false, error = "Controllo aggiornamenti non riuscito: " + ex.Message });
+        }
+    }
+
+    static string Sh(string s) => "'" + s.Replace("'", "'\\''") + "'";
+
+    // Esegue uno script bash (eventualmente come root via sudo) inoltrando l'output in SSE.
+    static async Task<int> RunBashAsync(Func<object, Task> send, string script, bool elevate,
+                                        Dictionary<string, string>? env = null, CancellationToken ct = default)
+    {
+        var useSudo = elevate && !Environment.IsPrivilegedProcess;
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            RedirectStandardInput = useSudo, UseShellExecute = false,
+        };
+        var wrapped = $"({script}) 2>&1";
+        if (useSudo) { psi.FileName = "sudo"; foreach (var a in new[] { "-S", "-p", "", "/bin/bash", "-c", wrapped }) psi.ArgumentList.Add(a); }
+        else         { psi.FileName = "/bin/bash"; psi.ArgumentList.Add("-c"); psi.ArgumentList.Add(wrapped); }
+        if (env is not null) foreach (var kv in env) psi.Environment[kv.Key] = kv.Value;
+
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        if (useSudo) { await proc.StandardInput.WriteLineAsync(_sudoPw ?? ""); proc.StandardInput.Close(); }
+        using var reg = ct.Register(() => { try { proc.Kill(true); } catch { } });
+        string? line;
+        while ((line = await proc.StandardOutput.ReadLineAsync()) is not null) await send(new { line });
+        foreach (var l in (await proc.StandardError.ReadToEndAsync()).Replace("\r", "").Split('\n'))
+            if (l.Length > 0) await send(new { line = l });
+        await proc.WaitForExitAsync();
+        return proc.ExitCode;
+    }
+
+    public static async Task UpdateInstallSseAsync(HttpContext ctx)
+    {
+        var send = BeginSse(ctx);
+        var blocker = InstallBlocker();
+        if (blocker is not null) { await send(new { error = blocker }); return; }
+        if (!Environment.IsPrivilegedProcess && _sudoPw is null)
+        {
+            await send(new { error = "Servono i permessi di root: inserisci la password sudo (scheda TAK Server) oppure avvia l'app come root." });
+            return;
+        }
+        if (Interlocked.Exchange(ref _updating, 1) == 1) { await send(new { error = "Aggiornamento già in corso." }); return; }
+
+        var handedOff = false;   // true quando lo script di sostituzione è partito (il flag resta attivo)
+        var ct = ctx.RequestAborted;
+        try
+        {
+            var info = await FetchLatestAsync(true);
+            if (info is null) { await send(new { error = "Nessuna versione pubblicata su GitHub." }); return; }
+            if (!IsNewer(info.Version, AppVersion)) { await send(new { error = $"L'app è già alla versione più recente ({AppVersion})." }); return; }
+
+            var work = Path.Combine(Path.GetDirectoryName(ConfigPath)!, "update");
+            if (Directory.Exists(work)) Directory.Delete(work, true);
+            Directory.CreateDirectory(work);
+
+            // 1) Download dei sorgenti del tag
+            var zipUrl = $"https://codeload.github.com/{UpdateRepo}/zip/refs/tags/{info.Tag}";
+            var zip    = Path.Combine(work, "src.zip");
+            await send(new { line = $"Scarico {info.Tag} da {zipUrl}" });
+            using (var resp = await GhHttp.GetAsync(zipUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+            {
+                if (!resp.IsSuccessStatusCode) { await send(new { error = $"Download sorgenti fallito: HTTP {(int)resp.StatusCode}" }); return; }
+                var total = resp.Content.Headers.ContentLength ?? -1L;
+                await using var s  = await resp.Content.ReadAsStreamAsync(ct);
+                await using var fs = File.Create(zip);
+                var buf = new byte[65536]; long done = 0, last = 0; int r;
+                while ((r = await s.ReadAsync(buf, ct)) > 0)
+                {
+                    await fs.WriteAsync(buf.AsMemory(0, r), ct); done += r;
+                    if (done - last > 131072) { last = done; await send(new { dl = true, done, total }); }
+                }
+                await send(new { dl = true, done, total });
+            }
+
+            // 2) Estrazione
+            var src = Path.Combine(work, "src");
+            ZipFile.ExtractToDirectory(zip, src);
+            var csproj = Directory.EnumerateFiles(src, "*.csproj", SearchOption.AllDirectories).FirstOrDefault();
+            if (csproj is null) { await send(new { error = "Progetto .csproj non trovato nei sorgenti scaricati." }); return; }
+            var projDir = Path.GetDirectoryName(csproj)!;
+
+            // 3) Compilazione (dotnet publish), come fa updateApp.sh
+            var pub = Path.Combine(work, "publish");
+            var dotnet = FindDotnet()!;
+            await send(new { phase = "build", line = $"Compilo con {dotnet} publish -c Release…" });
+            var env = new Dictionary<string, string> { ["DOTNET_NOLOGO"] = "1", ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1" };
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HOME")))   // servizi systemd senza HOME
+                env["HOME"] = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var rc = await RunBashAsync(send, $"cd {Sh(projDir)} && {Sh(dotnet)} publish -c Release -o {Sh(pub)} --nologo", false, env, ct);
+            var newDll = Path.Combine(pub, "takupdater.dll");
+            if (rc != 0 || !File.Exists(newDll)) { await send(new { error = $"Compilazione fallita (exit {rc})." }); return; }
+            var built = System.Reflection.AssemblyName.GetAssemblyName(newDll).Version;
+            var builtVer = built is null ? info.Version : $"{built.Major}.{built.Minor}.{built.Build}";
+            if (builtVer != info.Version)
+                await send(new { line = $"⚠ Il tag {info.Tag} contiene la versione {builtVer} (csproj non aggiornato?)." });
+
+            // 4) Script di sostituzione + riavvio (con ripristino automatico se non riparte)
+            var dst  = InstallDir();
+            var unit = SystemdUnit();
+            var log  = Path.Combine(work, "apply.log");
+            var script = Path.Combine(work, "apply.sh");
+            File.WriteAllText(script, $$"""
+                #!/bin/bash
+                # Generato da TAK Updater: sostituisce l'app con la nuova versione e la riavvia.
+                set -u
+                SRC={{Sh(pub)}}; DST={{Sh(dst)}}; SVC={{Sh(unit ?? "")}}
+                NEW="$DST.new"; BAK="$DST.bak"
+                exec >>{{Sh(log)}} 2>&1
+                echo "[$(date -Is)] Aggiornamento a {{builtVer}} in $DST"
+                [ -n "$SVC" ] && sleep 2
+                [ -f "$DST/takupdater.dll" ] && [ -f "$SRC/takupdater.dll" ] || { echo "Percorsi non validi"; exit 1; }
+                rm -rf "$NEW" && cp -a "$DST" "$NEW" && cp -a "$SRC/." "$NEW/" && chown -R --reference="$DST" "$NEW" \
+                  || { echo "Copia fallita"; rm -rf "$NEW"; exit 1; }
+                rm -rf "$BAK" && mv "$DST" "$BAK" && mv "$NEW" "$DST" \
+                  || { echo "Sostituzione fallita"; [ -d "$DST" ] || mv "$BAK" "$DST"; exit 1; }
+                echo "File sostituiti (versione precedente in $BAK)."
+                if [ -n "$SVC" ]; then
+                  systemctl restart "$SVC"
+                  sleep 15
+                  if ! systemctl is-active --quiet "$SVC"; then
+                    echo "La nuova versione non parte: ripristino la precedente."
+                    rm -rf "$DST" && mv "$BAK" "$DST" && systemctl restart "$SVC"
+                    exit 1
+                  fi
+                  echo "Servizio $SVC riavviato."
+                fi
+                echo "OK"
+                """.Replace("\r", ""));
+
+            if (unit is not null)
+            {
+                await send(new { phase = "apply", line = $"Avvio la sostituzione e il riavvio di «{unit}» (log: {log})…" });
+                rc = await RunBashAsync(send,
+                    $"systemd-run --unit=takupdater-update-$(date +%s) --collect --quiet /bin/bash {Sh(script)}", true);
+                if (rc != 0) { await send(new { error = $"Avvio dello script di aggiornamento fallito (exit {rc})." }); return; }
+                handedOff = true;
+                await send(new { finished = true, restarting = true, version = builtVer, log });
+            }
+            else
+            {
+                await send(new { phase = "apply", line = "App non avviata come servizio: sostituisco i file (riavvio manuale)." });
+                rc = await RunBashAsync(send, $"/bin/bash {Sh(script)}; s=$?; cat {Sh(log)}; exit $s", true);
+                if (rc != 0) { await send(new { error = $"Sostituzione fallita (exit {rc}), vedi {log}." }); return; }
+                await send(new { finished = true, restarting = false, version = builtVer, log });
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { try { await send(new { error = ex.Message }); } catch { } }
+        finally { if (!handedOff) Interlocked.Exchange(ref _updating, 0); }
+    }
+
     // Elimina un file estratto in ~/Scaricati/<PRODOTTO> (es. "Plugins/...apk").
     public static IResult LoadoutDelete(LoadoutDelDto? dto)
     {
@@ -1740,7 +2039,7 @@ static class Engine
     {
         "/api/credentials", "/api/seed", "/api/login", "/api/otp", "/api/installed",
         "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
-        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/install", "/api/restart",
+        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/update/install", "/api/install", "/api/restart",
         "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
         "/api/tak", "/api/quit",
     };
@@ -2245,7 +2544,7 @@ static class Engine
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.WriteLine(@"
 ╔════════════════════════════════════════╗
-║         TAK Updater v2.0               ║
+║         TAK Updater v" + AppVersion.PadRight(18) + @"║
 ║          interfaccia web locale        ║
 ╚════════════════════════════════════════╝");
         Console.ResetColor();
@@ -2404,6 +2703,9 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   @keyframes indet { from{background-position:200% 0} to{background-position:-200% 0} }
   .hidden { display:none; }
   .brand { display:flex; align-items:center; gap:.8rem; margin:.2rem 0 .4rem; }
+  .appver { color:#9aa6b2; text-decoration:none; }
+  .appver.upd { color:#e3a008; font-weight:600; }
+  .updnotes { white-space:pre-wrap; font-size:.82rem; background:#0f1419; border:1px solid #2a3441; border-radius:8px; padding:.5rem; margin-top:.4rem; max-height:200px; overflow:auto; }
   .brand img { height:60px; width:auto; filter:drop-shadow(0 2px 6px rgba(0,0,0,.5)); }
   .brand h1 { margin:0; }
   #nav { display:flex; gap:.3rem; margin:.6rem 0 1.2rem; flex-wrap:wrap; justify-content:center;
@@ -2438,7 +2740,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
 <body>
   <div class="brand">
     <img src="logo.png" alt="TAK" onerror="this.style.display='none'">
-    <div><h1>TAK Updater</h1><div class="sub">Downloader TAK Server / ATAK-CIV / WinTAK / TAKX</div></div>
+    <div><h1>TAK Updater</h1><div class="sub">Downloader TAK Server / ATAK-CIV / WinTAK / TAKX · <a id="appVer" href="#" class="appver">v…</a></div></div>
   </div>
   <div id="nav">
     <button class="navbtn active" data-page="Login">Accesso</button>
@@ -2541,6 +2843,25 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
     <div class="muted" style="font-size:.8rem; margin-top:.4rem;">
       Con una password impostata puoi condividere l'URL pulito (senza token): chi apre vede una pagina di login.
       Per uscire, cancella i cookie del sito nel browser.
+    </div>
+  </div>
+
+  <!-- Aggiornamento app (GitHub) -->
+  <div class="card" id="updCard">
+    <h2>⬆ Aggiornamento app <span class="pill" id="updPill">—</span></h2>
+    <div class="muted" style="font-size:.85rem;">
+      Versione installata: <code id="updCurrent">—</code> · Sorgente: <a id="updRepo" href="#" target="_blank" rel="noopener">GitHub</a>
+      <br>Modalità: <span id="updMode">—</span>
+    </div>
+    <div id="updState" class="muted" style="font-size:.85rem; margin-top:.4rem;"></div>
+    <div id="updNotes" class="updnotes hidden"></div>
+    <div style="margin-top:.5rem;">
+      <button id="updCheck" class="secondary">Controlla aggiornamenti</button>
+      <button id="updInstall" class="hidden">Scarica e installa</button>
+    </div>
+    <div id="updLogWrap" class="hidden" style="margin-top:.5rem;">
+      <div id="updPhase" class="muted" style="font-size:.85rem;"></div>
+      <div id="updLog" class="flist" style="max-height:220px; overflow:auto; font-family:monospace; font-size:.75rem;"></div>
     </div>
   </div>
 
@@ -3719,7 +4040,77 @@ async function delTakUser(u){
   else msg(j.error||'Errore eliminazione','err');
 }
 
+// ---- Aggiornamento app (GitHub) ----
+let updInfo=null, updEs=null;
+function updLog(t){ const f=$('updLog'); const d=document.createElement('div'); d.textContent=t; f.appendChild(d); f.scrollTop=f.scrollHeight; }
+async function checkUpdate(force){
+  if(force){ $('updState').textContent='Controllo su GitHub…'; $('updState').className='muted'; }
+  let j;
+  try{ j=await (await fetch('api/update/check'+(force?'?force=true':''))).json(); }
+  catch(e){ $('updState').textContent='Controllo non riuscito.'; $('updState').className='err'; return; }
+  updInfo=j;
+  $('updCurrent').textContent=j.current; $('updCurrent').title=j.build||'';
+  $('updMode').textContent=j.mode||'—';
+  $('updRepo').textContent='github.com/'+j.repo; $('updRepo').href=j.url||('https://github.com/'+j.repo);
+  const av=$('appVer'); av.textContent='v'+j.current; av.classList.toggle('upd', !!j.available);
+  show('updNotes',false); show('updInstall',false);
+  if(j.error){ $('updPill').textContent='?'; $('updState').textContent=j.error; $('updState').className='err'; return; }
+  if(j.available){
+    av.textContent='v'+j.current+' · ⬆ '+j.latest+' disponibile';
+    $('updPill').textContent='⬆ '+j.latest;
+    $('updState').innerHTML='<b style="color:#e3a008;">Disponibile la versione '+escHtml(j.latest)+'</b>'
+      +(j.canInstall?'':'<br><span class="muted">'+escHtml(j.reason||'')+'</span>');
+    if(j.notes){ $('updNotes').textContent=j.notes; show('updNotes',true); }
+    show('updInstall', j.canInstall && !j.running);
+    if(j.running) $('updState').innerHTML+='<br><span class="muted">Aggiornamento in corso…</span>';
+  } else {
+    $('updPill').textContent='aggiornata ✓';
+    $('updState').textContent='✓ App aggiornata (ultima versione pubblicata: '+j.latest+').'; $('updState').className='ok';
+  }
+}
+function waitRestart(ver){
+  const t0=Date.now();
+  const tick=async ()=>{
+    try{
+      const j=await (await fetch('api/version',{cache:'no-store'})).json();
+      if(j.version===ver){ $('updPhase').textContent='✓ Versione '+ver+' attiva. Ricarico la pagina…'; setTimeout(()=>location.reload(),1200); return; }
+    }catch(e){ /* servizio in riavvio */ }
+    if(Date.now()-t0>240000){
+      $('updPhase').textContent='La nuova versione non risponde: se non è partita è stata ripristinata la precedente (vedi '+(updInfo&&updInfo.log||'apply.log')+').';
+      $('updPhase').className='err'; show('updInstall',true); return;
+    }
+    setTimeout(tick,3000);
+  };
+  setTimeout(tick,4000);
+}
+$('updCheck').onclick=()=>checkUpdate(true);
+$('appVer').onclick=(e)=>{ e.preventDefault(); showPage('Login'); $('updCard').scrollIntoView({behavior:'smooth'}); };
+$('updInstall').onclick=async ()=>{
+  if(!updInfo || !updInfo.available) return;
+  if(!confirm('Scaricare e installare la versione '+updInfo.latest+'?\nL\'app verrà compilata e riavviata (circa 1-2 minuti).')) return;
+  if(!(await ensureSudo())) return;
+  show('updInstall',false); show('updLogWrap',true); $('updLog').innerHTML='';
+  $('updPhase').className='muted'; $('updPhase').textContent='Avvio…';
+  if(updEs){ updEs.close(); }
+  const es=new EventSource('api/update/install'); updEs=es; let finished=false;
+  es.onmessage=(e)=>{
+    const d=JSON.parse(e.data);
+    if(d.error){ $('updPhase').textContent='Errore: '+d.error; $('updPhase').className='err'; es.close(); updEs=null;
+      if(/sudo|root/i.test(d.error)) sudoSet=false; show('updInstall',true); return; }
+    if(d.finished){ finished=true; es.close(); updEs=null; updInfo.log=d.log;
+      if(d.restarting){ $('updPhase').textContent='Installazione avviata: riavvio dell\'app in corso…'; waitRestart(d.version); }
+      else { $('updPhase').textContent='✓ Versione '+d.version+' installata. Riavvia l\'app per usarla.'; $('updPhase').className='ok'; }
+      return; }
+    if(d.dl){ $('updPhase').textContent='Scarico sorgenti… '+fmt(d.done)+(d.total>0?' / '+fmt(d.total):''); return; }
+    if(d.line){ if(d.phase==='build') $('updPhase').textContent='Compilazione…'; if(d.phase==='apply') $('updPhase').textContent='Installazione…';
+      updLog(d.line); return; }
+  };
+  es.onerror=()=>{ es.close(); updEs=null;
+    if(!finished){ $('updPhase').textContent='Connessione interrotta durante l\'aggiornamento.'; $('updPhase').className='err'; show('updInstall',true); } };
+};
+
 refresh();
+checkUpdate(false);
 loadLocal();   // all'avvio: se c'è già un .deb in ~/Scaricati, mostralo pronto all'installazione
 </script>
 </body>

@@ -1,0 +1,21 @@
+# Changelog
+
+Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
+L'app mostra la sezione della nuova versione come note di aggiornamento.
+
+## [2.1.0] - 2026-11-27
+
+### Aggiunto
+- Scheda **TAKX**: scelta versione, download degli installer Windows/Linux e delle
+  risorse SDK da tak.gov con verifica SHA256 (file in `<download>/TAKX`).
+- Sezioni TAKX nella pagina «Prodotti & Plugin».
+- **Aggiornamento automatico** dell'app da GitHub (scheda Accesso → «Aggiornamento app»):
+  controlla i tag `vX.Y.Z`, scarica i sorgenti, li compila sul server, sostituisce l'app,
+  riavvia il servizio e ripristina la versione precedente se la nuova non parte.
+- Versione dell'app mostrata nell'intestazione, con avviso quando ne esiste una nuova.
+- Versioning: `<Version>` nel `.csproj`, `CHANGELOG.md` e script `release.ps1`.
+
+## [2.0.0]
+
+- Prima versione pubblicata: download TAK Server, loadout ATAK-CIV e WinTAK,
+  ATAK Onboarding, protezione sito, gestione login del TAK Server.
