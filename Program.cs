@@ -1,0 +1,3753 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.IO.Compression;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using HtmlAgilityPack;
+using OtpNet;
+using ZXing;
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  TAK.gov Updater v2.0 — app web (Linux / Windows)
+//
+//  `dotnet run`             → avvia il server HTTPS (LAN, porta 8770) e apre il browser
+//  `dotnet run -- --no-auth`→ avvia senza login/token (usa quando sei già dietro VPN)
+//  `dotnet run -- --port N` → usa una porta HTTPS diversa (default 8770)
+//  `dotnet run -- --reset`  → elimina la configurazione salvata
+//
+//  Accessibile dalle macchine della LAN via HTTPS (certificato autofirmato),
+//  protetta da un token/password d'accesso (salvo --no-auth).
+//  Nessuna dipendenza nativa: solo runtime .NET + browser.
+// ─────────────────────────────────────────────────────────────────────────────
+
+if (args.Contains("--reset"))
+{
+    Engine.Reset();
+    Console.WriteLine("[✓] Configurazione eliminata.");
+    return;
+}
+
+Engine.PrintBanner();
+// L'app parte SENZA protezione globale. L'accesso all'area riservata è gestito
+// dal nuovo sistema di "Protezione sito" (password + sblocco). Il vecchio token
+// di rete resta opt-in con --auth (raramente serve).
+Engine.AuthEnabled = args.Contains("--auth");
+
+// Porta HTTPS: default 8770 (evita la 8443 del TAK Server). Override con --port <n>.
+int preferredPort = 8770;
+var portIdx = Array.IndexOf(args, "--port");
+if (portIdx >= 0 && portIdx + 1 < args.Length && int.TryParse(args[portIdx + 1], out var pArg))
+    preferredPort = pArg;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Logging.ClearProviders();           // niente log di Kestrel/Hosting
+var (port, cert) = Engine.SetupHttps(preferredPort);
+builder.WebHost.ConfigureKestrel(o =>
+    o.Listen(System.Net.IPAddress.Any, port, lo => lo.UseHttps(cert)));
+
+var app = builder.Build();
+
+// L'app è servita sotto il prefisso /takupdater (es. https://host/takupdater).
+// UsePathBase rimuove il prefisso dalle richieste, così le route /api/... restano invariate.
+app.UsePathBase("/takupdater");
+
+// L'app risponde SOLO sotto /takupdater. La radice "/" è una pagina "hub" separata
+// (futuro menu dei servizi); gli altri percorsi senza prefisso danno 404.
+app.Use(async (ctx, next) =>
+{
+    if (ctx.Request.PathBase != "/takupdater")
+    {
+        var p = ctx.Request.Path.Value ?? "/";
+        if (p == "/" || p.Length == 0)
+        {
+            ctx.Response.ContentType = "text/html; charset=utf-8";
+            await ctx.Response.WriteAsync(Engine.HubHtml());
+        }
+        else ctx.Response.StatusCode = 404;
+        return;
+    }
+    await next();
+});
+
+// Autenticazione (disattivabile con --no-auth, es. quando l'accesso è già protetto da VPN):
+// cookie di sessione, oppure ?token=... (chiave di servizio) per il primo accesso.
+if (Engine.AuthEnabled)
+    app.Use(async (ctx, next) =>
+    {
+        var path   = ctx.Request.Path.Value ?? "/";
+        var qToken = ctx.Request.Query["token"].FirstOrDefault();
+
+        if (qToken == Engine.AccessToken)
+            ctx.Response.Cookies.Append("tak_auth", Engine.AccessToken,
+                new CookieOptions { HttpOnly = true, Secure = true, SameSite = SameSiteMode.Lax });
+
+        var authed = qToken == Engine.AccessToken || ctx.Request.Cookies["tak_auth"] == Engine.AccessToken;
+        if (authed || path == "/login" || path == "/api/auth" || path == "/logo.png") { await next(); return; }
+
+        if (path.StartsWith("/api"))
+        {
+            ctx.Response.StatusCode  = 401;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync("{\"error\":\"non autenticato\"}");
+        }
+        else
+        {
+            ctx.Response.Redirect("/takupdater/login");
+        }
+    });
+
+// Gate dell'area riservata: se il sito è protetto e la sessione non è sbloccata,
+// blocca gli endpoint riservati. Le pagine "aperte" (Onboarding, Prodotti) restano
+// accessibili a tutti.
+app.Use(async (ctx, next) =>
+{
+    var path = ctx.Request.Path.Value ?? "/";
+    if (Engine.IsRestrictedPath(path) && !Engine.IsUnlocked(ctx))
+    {
+        ctx.Response.StatusCode  = 403;
+        ctx.Response.ContentType = "application/json";
+        await ctx.Response.WriteAsync("{\"error\":\"Area riservata: sblocca con la password.\",\"locked\":true}");
+        return;
+    }
+    await next();
+});
+
+app.MapGet ("/logo.png",        () => Engine.ServeLogo());
+app.MapGet ("/login",           () => Results.Content(Engine.LoginHtml(), "text/html; charset=utf-8"));
+app.MapPost("/api/auth",        (HttpContext ctx, AuthDto dto) => Engine.Authenticate(ctx, dto));
+app.MapPost("/api/access",      (AuthDto dto) => Engine.SetAccessPassword(dto));
+app.MapGet ("/",                () => Results.Content(Engine.IndexHtml(), "text/html; charset=utf-8"));
+app.MapGet ("/api/state",       () => Results.Json(Engine.GetState()));
+app.MapPost("/api/credentials", (CredsDto dto) => Engine.SaveCredentials(dto));
+app.MapPost("/api/seed",        (TextDto dto)  => Engine.SaveSeed(dto));
+app.MapGet ("/api/seed/reveal", () => Results.Json(Engine.RevealSeed()));
+app.MapPost("/api/login",       () => Engine.LoginAsync());
+app.MapPost("/api/otp",         (OtpDto dto)   => Engine.SubmitOtpAsync(dto));
+app.MapGet ("/api/installed",   () => Results.Json(Engine.GetInstalled()));
+app.MapPost("/api/installed",   (InstalledDto dto) => Engine.SetInstalled(dto));
+app.MapGet ("/api/packages",    () => Engine.GetPackagesAsync());
+app.MapGet ("/api/download",    (HttpContext c, int index) => Engine.DownloadSseAsync(c, index));
+app.MapGet ("/api/local",       () => Results.Json(Engine.LocalFiles()));
+app.MapGet ("/api/loadout/versions",(string product) => Engine.LoadoutVersionsAsync(product));
+app.MapGet ("/api/loadout/download",(HttpContext c, string product, string version) => Engine.LoadoutDownloadSseAsync(c, product, version));
+app.MapGet ("/api/loadout/list",    (string product) => Results.Json(Engine.LoadoutList(product)));
+app.MapPost("/api/loadout/delete",  (LoadoutDelDto dto) => Engine.LoadoutDelete(dto));
+app.MapGet ("/api/loadout/file",    (string product, string name) => Engine.ServeLoadoutFile(product, name));
+app.MapGet ("/api/takx/versions",    () => Engine.TakxVersionsAsync());
+app.MapGet ("/api/takx/files",       (string? version) => Engine.TakxFilesAsync(version));
+app.MapGet ("/api/takx/download",    (HttpContext c, string? version, string? file) => Engine.TakxDownloadSseAsync(c, version, file));
+app.MapGet ("/api/dldir",           () => Results.Json(Engine.GetDlDir()));
+app.MapPost("/api/dldir",           (TextDto dto) => Engine.SetDlDir(dto));
+app.MapGet ("/api/browse",          (string? path) => Results.Json(Engine.Browse(path)));
+app.MapGet ("/api/onboard/dir",      () => Results.Json(Engine.GetOnboardDir()));
+app.MapPost("/api/onboard/dir",      (TextDto dto) => Engine.SetOnboardDir(dto));
+app.MapGet ("/api/onboard/sections", () => Results.Json(Engine.OnboardSections()));
+app.MapGet ("/api/onboard/file",     (string section, string name) => Engine.ServeOnboardFile(section, name));
+app.MapGet ("/api/protect/state",          (HttpContext c) => Results.Json(Engine.ProtectState(c)));
+app.MapPost("/api/protect/enable",         (HttpContext c, ProtectDto dto) => Engine.ProtectEnable(c, dto));
+app.MapPost("/api/protect/disable",        (HttpContext c) => Engine.ProtectDisable(c));
+app.MapPost("/api/unlock",                 (HttpContext c, ProtectDto dto) => Engine.Unlock(c, dto));
+app.MapPost("/api/lock",                   (HttpContext c) => Engine.Lock(c));
+app.MapPost("/api/protect/reset/request",  () => Engine.ResetRequest());
+app.MapPost("/api/protect/reset/confirm",  (HttpContext c, ResetDto dto) => Engine.ResetConfirm(c, dto));
+app.MapGet ("/api/tak/state",    () => Results.Json(Engine.TakState()));
+app.MapPost("/api/tak/config",   (TakConfigDto dto) => Engine.TakSaveConfig(dto));
+app.MapGet ("/api/tak/version",  () => Engine.TakVersionAsync());
+app.MapGet ("/api/tak/users",    () => Engine.TakListUsersAsync());
+app.MapGet ("/api/tak/groups",   () => Engine.TakGroupsAsync());
+app.MapPost("/api/tak/user",     (TakUserDto dto) => Engine.TakNewUserAsync(dto));
+app.MapPut ("/api/tak/password", (TakUserDto dto) => Engine.TakChangePasswordAsync(dto));
+app.MapPost("/api/tak/delete",   (NameDto dto) => Engine.TakDeleteUserAsync(dto.Name));
+app.MapGet ("/api/install",     (HttpContext c, string file) => Engine.InstallSseAsync(c, file));
+app.MapGet ("/api/restart",     (HttpContext c) => Engine.RestartSseAsync(c));
+app.MapPost("/api/delete",      (NameDto dto) => Engine.DeletePackage(dto));
+app.MapPost("/api/sudo",        (AuthDto dto) => Engine.SetSudo(dto));
+app.MapPost("/api/quit",        () => { Engine.Shutdown(app); return Results.Json(new { ok = true }); });
+
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    Engine.PrintAccessInfo(port);
+    Engine.OpenBrowser(Engine.AuthEnabled
+        ? $"https://localhost:{port}/takupdater/?token={Engine.AccessToken}"
+        : $"https://localhost:{port}/takupdater/");
+});
+
+app.Run();
+
+
+// =============================================================================
+//  MOTORE — logica TAK.gov + endpoint
+// =============================================================================
+static class Engine
+{
+    const string BASE_URL    = "https://tak.gov";
+    const string PRODUCT_URL = BASE_URL + "/products/tak-server";
+
+    static readonly string ConfigPath;
+    static readonly System.Net.CookieContainer Cookies = new();
+    static readonly HttpClient Http;          // flusso di login/auth (tak.gov ↔ auth.tak.gov)
+    static readonly HttpClient HttpProduct;   // richieste a tak.gov: pool separato anti-coalescing HTTP/2
+    static readonly JsonSerializerOptions JsonWeb = new(JsonSerializerDefaults.Web);
+
+    static string? _otpFormHtml;
+    static List<Package> _packages = new();
+    static bool _loggedIn;
+    static string? _sudoPw;   // password sudo in RAM (non persistita)
+
+    static Engine()
+    {
+        ConfigPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".takupdater", "config.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
+        Http        = MakeClient();
+        HttpProduct = MakeClient();
+    }
+
+    static HttpClient MakeClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            CookieContainer          = Cookies,   // cookie condivisi tra i due client
+            UseCookies               = true,
+            AllowAutoRedirect        = true,
+            MaxAutomaticRedirections = 10,
+            AutomaticDecompression   = System.Net.DecompressionMethods.All,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        };
+        var c = new HttpClient(handler)
+        {
+            DefaultRequestVersion = System.Net.HttpVersion.Version20,   // tak.gov richiede HTTP/2
+            DefaultVersionPolicy  = HttpVersionPolicy.RequestVersionOrLower,
+            Timeout               = TimeSpan.FromMinutes(20),           // zip loadout generati on-demand
+        };
+        var h = c.DefaultRequestHeaders;
+        h.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        h.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
+        h.Add("Accept-Language", "it-IT,it;q=0.9,en;q=0.8");
+        return c;
+    }
+
+    // ── Stato ────────────────────────────────────────────────────────────────
+    public static object GetState()
+    {
+        var (user, hasSeed) = PeekConfig();
+        return new
+        {
+            hasConfig = user is not null,
+            username  = user ?? "",
+            hasSeed,
+            loggedIn  = _loggedIn,
+            isRoot    = Environment.IsPrivilegedProcess,
+            authEnabled = AuthEnabled,
+            hasAccessPassword = !string.IsNullOrEmpty(ReadEnc()?.AccessPasswordHash),
+        };
+    }
+
+    // ── Credenziali ────────────────────────────────────────────────────────────
+    public static IResult SaveCredentials(CredsDto? dto)
+    {
+        var user = (dto?.Username ?? "").Trim();
+        if (user.Length == 0) return Results.Json(new { ok = false, error = "Username obbligatorio." });
+
+        var existing = ReadEnc();
+        var key      = GetMachineKey();
+        var pass     = dto?.Password ?? "";
+
+        if (pass.Length == 0)
+        {
+            // Mantieni la password salvata se non ne è stata inserita una nuova.
+            if (existing is not null && !string.IsNullOrEmpty(existing.Password))
+                pass = Decrypt(existing.Password, key);
+            else
+                return Results.Json(new { ok = false, error = "Password obbligatoria." });
+        }
+
+        Save(new EncryptedConfig(Encrypt(user, key), Encrypt(pass, key), existing?.TotpSeed));
+        return Results.Json(new { ok = true });
+    }
+
+    // ── Seed TOTP (dal QR letto nel browser) ────────────────────────────────────
+    public static IResult SaveSeed(TextDto? dto)
+    {
+        var (seed, error) = ExtractSeed(dto?.Text ?? "");
+        if (seed is null)               return Results.Json(new { ok = false, error });
+        if (!IsValidBase32Seed(seed))   return Results.Json(new { ok = false, error = "Seed non valido (base32)." });
+
+        var existing = ReadEnc();
+        var key      = GetMachineKey();
+        var enc = existing is not null
+            ? existing with { TotpSeed = Encrypt(seed, key) }
+            : new EncryptedConfig("", "", Encrypt(seed, key));
+        Save(enc);
+        return Results.Json(new { ok = true });
+    }
+
+    // ── Mostra il seed salvato + il codice OTP corrente (dati locali) ──────────────
+    public static object RevealSeed()
+    {
+        var (_, _, seed) = LoadCreds();
+        if (string.IsNullOrEmpty(seed)) return new { ok = false };
+        try
+        {
+            var code      = new Totp(Base32Encoding.ToBytes(seed.Replace(" ", "").ToUpper())).ComputeTotp();
+            var remaining = 30 - (int)(DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 30);
+            return new { ok = true, seed, code, remaining };
+        }
+        catch { return new { ok = true, seed, code = "", remaining = 0 }; }
+    }
+
+    // ── Login Keycloak ──────────────────────────────────────────────────────────
+    public static async Task<IResult> LoginAsync() => Results.Json(await DoLoginCoreAsync());
+
+    // Garantisce l'autenticazione prima di un'azione che la richiede (auto-login con seed).
+    public static async Task EnsureAuthAsync()
+    {
+        if (_loggedIn) return;
+        try { await DoLoginCoreAsync(); } catch { }
+    }
+
+    static async Task<object> DoLoginCoreAsync()
+    {
+        var (user, pass, seed) = LoadCreds();
+        if (user is null || pass is null)
+            return new { status = "error", message = "Credenziali non configurate." };
+
+        try
+        {
+            var resp     = await Http.GetAsync(PRODUCT_URL);
+            var finalUrl = resp.RequestMessage!.RequestUri!.ToString();
+            if (!resp.IsSuccessStatusCode)
+                return new { status = "error", message = HttpDiag("Apertura tak.gov", resp, finalUrl) };
+            var html = await resp.Content.ReadAsStringAsync();
+
+            if (!finalUrl.Contains("auth.tak.gov"))
+            {
+                _loggedIn = true;
+                return new { status = "ok" };
+            }
+
+            var postResp = await Http.PostAsync(ParseFormAction(html),
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["username"] = user, ["password"] = pass, ["credentialId"] = ""
+                }));
+            var postUrl = postResp.RequestMessage!.RequestUri!.ToString();
+            if (!postResp.IsSuccessStatusCode)
+                return new { status = "error", message = HttpDiag("Invio credenziali", postResp, postUrl) };
+            var postHtml = await postResp.Content.ReadAsStringAsync();
+
+            if (postUrl.Contains("auth.tak.gov"))
+            {
+                // È richiesto l'OTP.
+                if (!string.IsNullOrEmpty(seed))
+                {
+                    var otp = new Totp(Base32Encoding.ToBytes(seed.Replace(" ", "").ToUpper())).ComputeTotp();
+                    var (ok, freshHtml, kcErr) = await TryOtpAsync(postHtml, otp);
+                    if (ok) return new { status = "ok" };
+
+                    // OTP automatico rifiutato: passa al manuale come fallback/diagnosi.
+                    _otpFormHtml = freshHtml;
+                    var why = kcErr is not null ? $" Server: «{kcErr}»." : "";
+                    return new
+                    {
+                        status  = "otp",
+                        message = $"OTP automatico ({otp}) rifiutato.{why} Inserisci il codice corrente dall'authenticator qui sotto."
+                    };
+                }
+                _otpFormHtml = postHtml;
+                return new { status = "otp" };
+            }
+
+            var check = await Http.GetAsync(PRODUCT_URL);
+            if (check.RequestMessage!.RequestUri!.ToString().Contains("auth.tak.gov"))
+                return new { status = "error", message = "Login fallito — controlla username e password." };
+
+            _loggedIn = true;
+            return new { status = "ok" };
+        }
+        catch (Exception ex)
+        {
+            return new { status = "error", message = ex.Message };
+        }
+    }
+
+    public static async Task<IResult> SubmitOtpAsync(OtpDto? dto)
+    {
+        var code = (dto?.Code ?? "").Trim();
+        if (_otpFormHtml is null) return Results.Json(new { status = "error", message = "Sessione di login scaduta, riprova l'accesso." });
+        if (code.Length == 0)     return Results.Json(new { status = "error", message = "Codice OTP vuoto." });
+
+        try
+        {
+            var (ok, freshHtml, kcErr) = await TryOtpAsync(_otpFormHtml, code);
+            if (ok) return Results.Json(new { status = "ok" });
+            _otpFormHtml = freshHtml;   // form aggiornato per un nuovo tentativo
+            return Results.Json(new { status = "error",
+                message = kcErr is not null ? $"Server: «{kcErr}»" : "OTP non valido o scaduto. Riprova con un codice fresco." });
+        }
+        catch (Exception ex)
+        {
+            return Results.Json(new { status = "error", message = $"Errore invio OTP: {ex.Message}" });
+        }
+    }
+
+    // Invia l'OTP rilevando dinamicamente campo OTP e campi nascosti del form Keycloak.
+    // Ritorna (riuscito, html ricevuto, messaggio d'errore del server se presente).
+    static async Task<(bool ok, string html, string? error)> TryOtpAsync(string formHtml, string otp)
+    {
+        var doc = new HtmlDocument(); doc.LoadHtml(formHtml);
+        var form = doc.DocumentNode.SelectSingleNode("//form[@method='post']")
+                   ?? throw new Exception("Form OTP non trovato nella pagina.");
+        var action = form.GetAttributeValue("action", "");
+        if (string.IsNullOrEmpty(action)) throw new Exception("Action del form OTP vuota.");
+
+        var fields = new Dictionary<string, string>();
+        string? otpField = null;
+        foreach (var inp in form.SelectNodes(".//input[@name]") ?? Enumerable.Empty<HtmlNode>())
+        {
+            var name = inp.GetAttributeValue("name", "");
+            var type = inp.GetAttributeValue("type", "text").ToLowerInvariant();
+            var val  = HtmlEntity.DeEntitize(inp.GetAttributeValue("value", ""));
+            if (type == "hidden") fields[name] = val;
+            else if (type == "submit") fields[name] = val;
+            else if (otpField is null && type is "text" or "tel" or "number" or "password") otpField = name;
+        }
+        otpField ??= "otp";
+        fields[otpField] = otp;
+        if (!fields.ContainsKey("login")) fields["login"] = "Log In";
+
+        Console.WriteLine($"[i] OTP → action: {action}");
+        Console.WriteLine($"[i] OTP → campi: {string.Join(", ", fields.Keys)}  (campo codice: {otpField})");
+
+        var otpResp = await Http.PostAsync(action, new FormUrlEncodedContent(fields));
+        var url  = otpResp.RequestMessage!.RequestUri!.ToString();
+        var html = await otpResp.Content.ReadAsStringAsync();
+
+        if (!url.Contains("auth.tak.gov"))
+        {
+            var check = await Http.GetAsync(PRODUCT_URL);
+            if (!check.RequestMessage!.RequestUri!.ToString().Contains("auth.tak.gov"))
+            {
+                _loggedIn    = true;
+                _otpFormHtml = null;
+                return (true, html, null);
+            }
+        }
+
+        var kcErr = ExtractKcError(html);
+        if (kcErr is not null) Console.WriteLine($"[✗] Keycloak: {kcErr}");
+        return (false, html, kcErr);
+    }
+
+    // Estrae il messaggio d'errore/feedback dalla pagina Keycloak (vari temi).
+    static string? ExtractKcError(string html)
+    {
+        var doc = new HtmlDocument(); doc.LoadHtml(html);
+        string[] selectors =
+        {
+            "//*[contains(@class,'kc-feedback-text')]",
+            "//*[contains(@class,'pf-c-alert__title')]",
+            "//*[@id='input-error-otp-code']",
+            "//*[@id='input-error']",
+            "//*[contains(@class,'alert-error')]",
+            "//*[contains(@class,'instruction')]",
+        };
+        foreach (var xp in selectors)
+        {
+            var n = doc.DocumentNode.SelectSingleNode(xp);
+            var t = n is null ? null : HtmlEntity.DeEntitize(n.InnerText).Trim();
+            if (!string.IsNullOrWhiteSpace(t)) return Regex.Replace(t, @"\s+", " ");
+        }
+        return null;
+    }
+
+    // ── Pacchetti ────────────────────────────────────────────────────────────────
+    public static async Task<IResult> GetPackagesAsync()
+    {
+        await EnsureAuthAsync();
+        if (!_loggedIn) return Results.Json(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda TAK Server." });
+        try
+        {
+            var resp = await HttpProduct.GetAsync(PRODUCT_URL);
+            var finalUrl = resp.RequestMessage!.RequestUri!.ToString();
+            if (!resp.IsSuccessStatusCode)
+                return Results.Json(new { error = HttpDiag("Lista pacchetti", resp, finalUrl) });
+            var doc = new HtmlDocument();
+            doc.LoadHtml(await resp.Content.ReadAsStringAsync());
+            _packages = new List<Package>();
+            foreach (var link in doc.DocumentNode.SelectNodes("//a[@href]") ?? Enumerable.Empty<HtmlNode>())
+            {
+                var href = link.GetAttributeValue("href", "");
+                if (!href.Contains("active_storage")) continue;
+                var fn = System.Net.WebUtility.UrlDecode(Path.GetFileName(href.Split('?')[0]));
+                if (!new[] { ".rpm", ".deb", ".zip", ".tar.gz", ".run" }
+                    .Any(e => fn.EndsWith(e, StringComparison.OrdinalIgnoreCase))) continue;
+                _packages.Add(new Package(fn, href.StartsWith("http") ? href : $"{BASE_URL}{href}"));
+            }
+            // "Consigliato": il pacchetto Debian principale takserver_<ver>_all.deb
+            // (esclude -core, -database, -fed-hub, ecc.).
+            bool IsRecommended(string f) => Regex.IsMatch(f, @"^takserver_\d.*_all\.deb$", RegexOptions.IgnoreCase);
+
+            // Confronto con la versione installata → flag "isNew".
+            var (instVer, _) = ResolveInstalled();
+            var instTuple = instVer is null ? null : ParseVer(instVer);
+            var hostExt   = HostPkgExt();   // ".deb" / ".rpm" / "" (es. Windows)
+            var dlDir     = DownloadDir();
+
+            var list = _packages
+                .Select((p, i) =>
+                {
+                    var pv    = ParseVer(p.Filename);
+                    var isNew = instTuple.HasValue && pv.HasValue && CompareVer(pv.Value, instTuple.Value) > 0;
+                    var compatible = hostExt.Length == 0 || p.Filename.EndsWith(hostExt, StringComparison.OrdinalIgnoreCase);
+                    var path  = Path.Combine(dlDir, p.Filename);
+                    var info  = new FileInfo(path);
+                    return new
+                    {
+                        index       = i,
+                        filename    = p.Filename,
+                        recommended = IsRecommended(p.Filename),
+                        isNew,
+                        compatible,
+                        installable = hostExt.Length > 0 && p.Filename.EndsWith(hostExt, StringComparison.OrdinalIgnoreCase),
+                        downloaded     = info.Exists,
+                        downloadedSize = info.Exists ? info.Length : 0,
+                        version     = pv.HasValue ? $"{pv.Value.maj}.{pv.Value.min}-RELEASE{pv.Value.rel}" : "",
+                    };
+                })
+                .OrderByDescending(p => p.recommended)
+                .ThenByDescending(p => p.isNew)
+                .ToList();
+            return Results.Json(new { packages = list, installed = instVer ?? "", hostExt });
+        }
+        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+    }
+
+    // Home dell'utente reale (se avviato via sudo dall'app, NON quella di root).
+    static string UserHome()
+    {
+        var sudo = Environment.GetEnvironmentVariable("SUDO_USER");
+        if (OperatingSystem.IsLinux() && !string.IsNullOrEmpty(sudo)) return $"/home/{sudo}";
+        return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    // Cartella dei download: config UI → env TAK_DL_DIR → ~/Scaricati.
+    public static string DownloadDir()
+    {
+        var cfg = ReadEnc()?.DlDir;
+        var env = Environment.GetEnvironmentVariable("TAK_DL_DIR");
+        var dir = !string.IsNullOrEmpty(cfg) ? cfg!
+                : !string.IsNullOrEmpty(env) ? env
+                : Path.Combine(UserHome(), "Scaricati");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    public static object GetDlDir() => new { path = DownloadDir() };
+
+    // Elenca le sottocartelle di un percorso (per il modal di scelta cartella).
+    public static object Browse(string? path)
+    {
+        string cur;
+        try { cur = string.IsNullOrWhiteSpace(path) ? DownloadDir() : Path.GetFullPath(path); }
+        catch { cur = DownloadDir(); }
+        if (!Directory.Exists(cur)) cur = DownloadDir();
+        string? parent = Directory.GetParent(cur)?.FullName;
+        var dirs = new List<string>();
+        try
+        {
+            dirs = new DirectoryInfo(cur).GetDirectories()
+                .Where(d => !d.Attributes.HasFlag(FileAttributes.Hidden) && !d.Attributes.HasFlag(FileAttributes.System))
+                .Select(d => d.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+        catch { }
+        return new { path = cur, parent, dirs };
+    }
+
+    public static IResult SetDlDir(TextDto? dto)
+    {
+        var path = (dto?.Text ?? "").Trim();
+        var enc  = ReadEnc() ?? new EncryptedConfig("", "", null);
+        try
+        {
+            if (path.Length > 0) Directory.CreateDirectory(path);   // verifica che sia creabile/scrivibile
+            Save(enc with { DlDir = path.Length == 0 ? null : path });
+            return Results.Json(new { ok = true, path = DownloadDir() });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    // ── ATAK Onboarding ────────────────────────────────────────────────────────
+    // Cartella base dell'onboarding: config UI → env TAK_ONBOARD_DIR → <download>/Onboarding.
+    public static string OnboardingDir()
+    {
+        var cfg = ReadEnc()?.OnboardDir;
+        var env = Environment.GetEnvironmentVariable("TAK_ONBOARD_DIR");
+        var dir = !string.IsNullOrEmpty(cfg) ? cfg!
+                : !string.IsNullOrEmpty(env) ? env
+                : Path.Combine(DownloadDir(), "Onboarding");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    public static object GetOnboardDir() => new { path = OnboardingDir() };
+
+    public static IResult SetOnboardDir(TextDto? dto)
+    {
+        var path = (dto?.Text ?? "").Trim();
+        var enc  = ReadEnc() ?? new EncryptedConfig("", "", null);
+        try
+        {
+            if (path.Length > 0) Directory.CreateDirectory(path);   // verifica creabile/scrivibile
+            Save(enc with { OnboardDir = path.Length == 0 ? null : path });
+            return Results.Json(new { ok = true, path = OnboardingDir() });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    // Una sezione per ogni sottocartella della cartella base. In ciascuna:
+    // il primo file .md (struttura della pagina) + tutti gli altri file (scaricabili).
+    public static object OnboardSections()
+    {
+        var baseDir = OnboardingDir();
+        var sections = new List<object>();
+        try
+        {
+            foreach (var dir in new DirectoryInfo(baseDir).GetDirectories()
+                         .Where(d => !d.Attributes.HasFlag(FileAttributes.Hidden) && !d.Attributes.HasFlag(FileAttributes.System))
+                         .OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                var mdFile = dir.GetFiles("*.md", SearchOption.TopDirectoryOnly)
+                                .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+                string? md = null;
+                if (mdFile is not null) { try { md = File.ReadAllText(mdFile.FullName); } catch { } }
+
+                var files = dir.GetFiles("*", SearchOption.AllDirectories)
+                    .Where(f => !f.Name.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+                    .Where(f => !f.Attributes.HasFlag(FileAttributes.Hidden))
+                    .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(f => (object)new { name = Path.GetRelativePath(dir.FullName, f.FullName).Replace('\\', '/'), size = f.Length })
+                    .ToList();
+
+                sections.Add(new { name = dir.Name, md, files });
+            }
+        }
+        catch (Exception ex) { return new { error = ex.Message, sections, @base = baseDir }; }
+        return new { sections, @base = baseDir };
+    }
+
+    // Serve al browser un singolo file di onboarding (download).
+    public static IResult ServeOnboardFile(string section, string name)
+    {
+        var sec = (section ?? "").Trim();
+        if (sec.Length == 0 || sec.Contains("..") || sec.Contains('/') || sec.Contains('\\')) return Results.BadRequest();
+        var rel = (name ?? "").Replace('\\', '/');
+        if (rel.Length == 0 || rel.Contains("..")) return Results.BadRequest();
+        var baseDir = Path.GetFullPath(OnboardingDir());
+        var secDir  = Path.GetFullPath(Path.Combine(baseDir, sec));
+        if (!secDir.StartsWith(baseDir + Path.DirectorySeparatorChar)) return Results.NotFound();
+        var full = Path.GetFullPath(Path.Combine(secDir, rel));
+        if (!full.StartsWith(secDir + Path.DirectorySeparatorChar) || !File.Exists(full)) return Results.NotFound();
+        return Results.File(full, "application/octet-stream", Path.GetFileName(full));
+    }
+
+    // Serve al browser un file estratto (download del singolo APK).
+    public static IResult ServeLoadoutFile(string product, string name)
+    {
+        if (!ValidProduct(product)) return Results.NotFound();
+        var rel = (name ?? "").Replace('\\', '/');
+        if (rel.Length == 0 || rel.Contains("..")) return Results.BadRequest();
+        var baseDir = Path.GetFullPath(LoadoutDir(product));
+        var full = Path.GetFullPath(Path.Combine(baseDir, rel));
+        if (!full.StartsWith(baseDir + Path.DirectorySeparatorChar) || !File.Exists(full)) return Results.NotFound();
+        return Results.File(full, "application/octet-stream", Path.GetFileName(full));
+    }
+
+    // Rimuove dal Cestino (XDG Trash) eventuali copie del file (anche con suffisso .2, ecc.).
+    static void PurgeFromTrash(string filename)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        try
+        {
+            var filesDir = Path.Combine(UserHome(), ".local/share/Trash/files");
+            var infoDir  = Path.Combine(UserHome(), ".local/share/Trash/info");
+            if (Directory.Exists(filesDir))
+                foreach (var p in Directory.EnumerateFiles(filesDir).Where(x => Path.GetFileName(x).StartsWith(filename)))
+                    File.Delete(p);
+            if (Directory.Exists(infoDir))
+                foreach (var p in Directory.EnumerateFiles(infoDir).Where(x => Path.GetFileName(x).StartsWith(filename)))
+                    File.Delete(p);
+        }
+        catch { }
+    }
+
+    public static IResult SetSudo(AuthDto? dto)
+    {
+        _sudoPw = string.IsNullOrEmpty(dto?.Password) ? null : dto!.Password;
+        return Results.Json(new { ok = true });
+    }
+
+    // Pacchetti già scaricati in ~/Scaricati (indipendente dal login tak.gov).
+    public static object LocalFiles()
+    {
+        var dir     = DownloadDir();
+        var hostExt = HostPkgExt();
+        var files = new DirectoryInfo(dir).GetFiles()
+            .Where(f => f.Name.StartsWith("takserver", StringComparison.OrdinalIgnoreCase)
+                     && (f.Name.EndsWith(".deb", StringComparison.OrdinalIgnoreCase)
+                      || f.Name.EndsWith(".rpm", StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(f => f.LastWriteTimeUtc)
+            .Select(f => new
+            {
+                name        = f.Name,
+                size        = f.Length,
+                installable = hostExt.Length > 0 && f.Name.EndsWith(hostExt, StringComparison.OrdinalIgnoreCase),
+            })
+            .ToList();
+        return new { files };
+    }
+
+    // ── ATAK-CIV: loadout (plugin + prodotti) ──────────────────────────────────────
+    // Prodotti con loadout (cartella di destinazione + etichetta).
+    static readonly Dictionary<string, (string folder, string label)> Products = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["atak-civ"]   = ("ATAK",   "ATAK-CIV"),
+        ["wintak-civ"] = ("WINTAK", "WinTAK-CIV"),
+        ["takx-civ"]   = ("TAKX",   "TAKX-CIV"),    // niente loadout: installer diretti (vedi sezione TAKX)
+    };
+    static bool ValidProduct(string? p) => p is not null && Products.ContainsKey(p);
+
+    static string LoadoutDir(string product)
+    {
+        var d = Path.Combine(DownloadDir(), Products[product].folder);
+        Directory.CreateDirectory(d);
+        return d;
+    }
+
+    static string PrettyLoadout(string product, string id)   // "atak-civ-5-7-0" → "ATAK-CIV 5.7.0"
+    {
+        var prefix = product + "-";
+        var v = id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? id[prefix.Length..] : id;
+        return Products[product].label + " " + v.Replace('-', '.');
+    }
+
+    // Elenca le versioni (dai link "loadouts/new?product_version=...") di un prodotto.
+    public static async Task<IResult> LoadoutVersionsAsync(string product)
+    {
+        if (!ValidProduct(product)) return Results.Json(new { error = "Prodotto non valido." });
+        await EnsureAuthAsync();
+        if (!_loggedIn) return Results.Json(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda Accesso." });
+        try
+        {
+            var resp = await HttpProduct.GetAsync($"{BASE_URL}/products/{product}");
+            var finalUrl = resp.RequestMessage!.RequestUri!.ToString();
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { error = HttpDiag(product, resp, finalUrl) });
+            var doc = new HtmlDocument(); doc.LoadHtml(await resp.Content.ReadAsStringAsync());
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var versions = new List<object>();
+            foreach (var a in doc.DocumentNode.SelectNodes("//a[@href]") ?? Enumerable.Empty<HtmlNode>())
+            {
+                var m = Regex.Match(a.GetAttributeValue("href", ""), @"product_version=([a-z0-9.\-]+)", RegexOptions.IgnoreCase);
+                if (!m.Success) continue;
+                var id = m.Groups[1].Value;
+                if (seen.Add(id)) versions.Add(new { id, label = PrettyLoadout(product, id) });
+            }
+            return Results.Json(new { versions });
+        }
+        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+    }
+
+    // Scarica lo zip del loadout per una versione ed estrae Plugins/Products in ~/Scaricati/ATAK.
+    public static async Task LoadoutDownloadSseAsync(HttpContext ctx, string product, string version)
+    {
+        var send = BeginSse(ctx);
+        if (!ValidProduct(product)) { await send(new { error = "Prodotto non valido." }); return; }
+        await EnsureAuthAsync();
+        if (!_loggedIn) { await send(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda Accesso." }); return; }
+        var ver = Regex.IsMatch(version ?? "", @"^[a-z0-9.\-]+$", RegexOptions.IgnoreCase) ? version! : "";
+        if (ver.Length == 0) { await send(new { error = "Versione non valida." }); return; }
+
+        var token = ctx.RequestAborted;   // si attiva se il client preme Stop
+        string? partialZip = null;
+        try
+        {
+            var pageUrl = $"{BASE_URL}/products/{product}/loadouts/new?product_version={ver}";
+            await send(new { line = $"Apro {pageUrl}" });
+            var page = await HttpProduct.GetAsync(pageUrl);
+            if (!page.IsSuccessStatusCode) { await send(new { error = HttpDiag("Loadout", page, pageUrl) }); return; }
+            await send(new { line = $"(pagina loadout OK: HTTP/{page.Version}, URL {page.RequestMessage?.RequestUri})" });
+            var doc = new HtmlDocument(); doc.LoadHtml(await page.Content.ReadAsStringAsync());
+
+            // Individua il download: prima un anchor, poi un form (Rails button_to).
+            string? href = null;
+            var anchors = doc.DocumentNode.SelectNodes("//a[@href]")?.ToList() ?? new();
+            href ??= anchors.FirstOrDefault(a =>
+                { var t = a.InnerText.ToLowerInvariant(); return t.Contains("download") && (t.Contains("plugin") || t.Contains("product")); })?.GetAttributeValue("href", null);
+            href ??= anchors.FirstOrDefault(a => a.GetAttributeValue("href", "").Contains("active_storage"))?.GetAttributeValue("href", null);
+            href ??= anchors.FirstOrDefault(a => a.GetAttributeValue("href", "").EndsWith(".zip", StringComparison.OrdinalIgnoreCase))?.GetAttributeValue("href", null);
+
+            HttpResponseMessage dl;
+            long estTotal = 0;   // dimensione stimata = somma dei file selezionati (come la stima del sito)
+            if (href is not null)
+            {
+                var zipUrl = href.StartsWith("http") ? href : $"{BASE_URL}{href}";
+                await send(new { line = $"Scarico (link): {zipUrl}" });
+                dl = await SendResilientAsync(() => new HttpRequestMessage(HttpMethod.Get, zipUrl));
+            }
+            else
+            {
+                var forms = doc.DocumentNode.SelectNodes("//form")?.ToList() ?? new();
+                HtmlNode? form = null;
+                foreach (var fm in forms)
+                {
+                    var btn = string.Join(" ", (fm.SelectNodes(".//button|.//input") ?? Enumerable.Empty<HtmlNode>())
+                                  .Select(b => b.InnerText + " " + b.GetAttributeValue("value", ""))).ToLowerInvariant();
+                    var act = fm.GetAttributeValue("action", "");
+                    if ((btn.Contains("download") && (btn.Contains("plugin") || btn.Contains("product") || btn.Contains("version")))
+                        || act.Contains("loadout")) { form = fm; break; }
+                }
+                if (form is null)
+                {
+                    await send(new { line = "Download non trovato. Anchor della pagina:" });
+                    foreach (var a in anchors.Take(30)) await send(new { line = "  a " + a.GetAttributeValue("href", "") });
+                    await send(new { line = "Form della pagina:" });
+                    foreach (var fm in forms) await send(new { line = "  form " + fm.GetAttributeValue("method", "get") + " " + fm.GetAttributeValue("action", "") });
+                    await send(new { error = "Impossibile individuare lo zip del loadout (vedi anchor/form sopra)." });
+                    return;
+                }
+                var action    = form.GetAttributeValue("action", "");
+                var absAction = action.StartsWith("http") ? action : $"{BASE_URL}{action}";
+                var fields    = CollectForm(form, ver);
+
+                // Somma le dimensioni (data-resource-file-size) dei checkbox selezionati.
+                foreach (var inp in form.SelectNodes(".//input[@data-resource-file-size]") ?? Enumerable.Empty<HtmlNode>())
+                {
+                    var nm = inp.GetAttributeValue("name", "");
+                    var ty = inp.GetAttributeValue("type", "").ToLowerInvariant();
+                    var included = (ty is "checkbox" or "radio") && (nm.EndsWith("[]") || inp.Attributes.Contains("checked"));
+                    if (included && long.TryParse(inp.GetAttributeValue("data-resource-file-size", "0"), out var sz)) estTotal += sz;
+                }
+                await send(new { line = $"Invio form POST {absAction} ({fields.Count} campi, stima ~{estTotal / 1048576.0:F0} MB)" });
+                dl = await SendResilientAsync(() =>
+                {
+                    var r = new HttpRequestMessage(HttpMethod.Post, absAction) { Content = new FormUrlEncodedContent(fields) };
+                    r.Headers.TryAddWithoutValidation("Origin", BASE_URL);            // come un submit da browser
+                    r.Headers.Referrer = new Uri(pageUrl);
+                    r.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                    return r;
+                });
+            }
+
+            if (!dl.IsSuccessStatusCode)
+            {
+                await send(new { line = $"HTTP {(int)dl.StatusCode} {dl.StatusCode} — HTTP/{dl.Version} — {dl.RequestMessage?.RequestUri}" });
+                await send(new { error = $"Download fallito: HTTP {(int)dl.StatusCode} {dl.StatusCode}." });
+                dl.Dispose(); return;
+            }
+
+            // La POST crea il loadout e fa 302 → /products/atak-civ?...&zfs=<TOKEN>.
+            // Lo zip completo si scarica da https://zfs.tak.gov/stream/<TOKEN>.
+            var ct = dl.Content.Headers.ContentType?.MediaType ?? "";
+            if (ct.Contains("html"))
+            {
+                var finalUrl = dl.RequestMessage?.RequestUri;
+                dl.Dispose();
+                var zfs = finalUrl is not null
+                    ? System.Web.HttpUtility.ParseQueryString(finalUrl.Query)["zfs"] : null;
+                if (string.IsNullOrEmpty(zfs))
+                {
+                    await send(new { error = $"Token 'zfs' non trovato nel redirect ({finalUrl}). Impossibile scaricare lo zip." });
+                    return;
+                }
+                var zipUrl2 = $"https://zfs.tak.gov/stream/{zfs}";
+                await send(new { line = $"Loadout creato (zfs={zfs}). Scarico zip: {zipUrl2}" });
+                dl = await SendResilientAsync(() => new HttpRequestMessage(HttpMethod.Get, zipUrl2));
+                ct = dl.Content.Headers.ContentType?.MediaType ?? "";
+                if (!dl.IsSuccessStatusCode)
+                {
+                    await send(new { error = $"Download zip fallito: HTTP {(int)dl.StatusCode} (HTTP/{dl.Version}) — {zipUrl2}" });
+                    dl.Dispose(); return;
+                }
+                if (ct.Contains("html"))
+                {
+                    await send(new { error = $"zfs stream ha risposto HTML ({ct}) invece dello zip." });
+                    dl.Dispose(); return;
+                }
+            }
+
+            var tmp = Path.Combine(Path.GetTempPath(), $"atak-{ver}-{Guid.NewGuid():N}.zip");
+            partialZip = tmp;
+            using (dl)
+            {
+                var total = dl.Content.Headers.ContentLength ?? -1L;
+                if (total <= 0) total = estTotal;   // lo zip on-demand non manda Content-Length → usa la stima
+                var buf = new byte[65536]; long done = 0, last = 0, lastB = 0;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                double lastT = 0, ema = 0; bool emaInit = false;
+                await using var s = await dl.Content.ReadAsStreamAsync(token);
+                await using var fs = File.Create(tmp);
+                int r;
+                while ((r = await s.ReadAsync(buf, token)) > 0)
+                {
+                    await fs.WriteAsync(buf.AsMemory(0, r), token); done += r;
+                    if (done - last > 524288 || done == total)
+                    {
+                        last = done;
+                        var now  = sw.Elapsed.TotalSeconds;
+                        var inst = now > lastT ? (done - lastB) / (now - lastT) : 0;     // istantanea (ultima finestra)
+                        ema = emaInit ? ema * 0.6 + inst * 0.4 : inst; emaInit = true;   // media mobile (stabile)
+                        lastT = now; lastB = done;
+                        var eta = ema > 0 && total > done ? (long)((total - done) / ema) : -1;
+                        await send(new { dl = true, done, total, pct = total > 0 ? Math.Min((double)done / total, 1.0) : 0, speed = ema, eta });
+                    }
+                }
+            }
+
+            await send(new { line = "Estrazione…" });
+            var atak = LoadoutDir(product);
+            int nPlug = 0, nProd = 0, nOther = 0;
+            using (var za = ZipFile.OpenRead(tmp))
+            {
+                var entries = za.Entries.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
+                await send(new { line = $"Zip: {entries.Count} file totali" });
+
+                // Rimuovi un'eventuale cartella wrapper comune in cima.
+                var tops = entries.Select(e => e.FullName.Replace('\\', '/').Split('/')[0]).Distinct().ToList();
+                var commonTop = (tops.Count == 1 && entries.All(e => e.FullName.Replace('\\', '/').Contains('/')))
+                    ? tops[0] + "/" : "";
+
+                var n = entries.Count; var idx = 0;
+                foreach (var e in entries)
+                {
+                    var rel = e.FullName.Replace('\\', '/');
+                    if (commonTop.Length > 0 && rel.StartsWith(commonTop, StringComparison.OrdinalIgnoreCase))
+                        rel = rel[commonTop.Length..];
+                    idx++;
+                    if (rel.Length == 0) continue;
+
+                    var outPath = Path.Combine(atak, rel);
+                    Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+                    e.ExtractToFile(outPath, true);
+
+                    if (rel.StartsWith("Plugins/", StringComparison.OrdinalIgnoreCase)) nPlug++;
+                    else if (rel.StartsWith("Products/", StringComparison.OrdinalIgnoreCase)) nProd++;
+                    else nOther++;
+                    await send(new { ex = true, file = rel, size = e.Length, i = idx, n });
+                }
+            }
+            File.Delete(tmp);
+            await send(new { line = $"Estratti: {nProd} prodotti, {nPlug} plugin" + (nOther > 0 ? $", {nOther} altri" : "") });
+            await send(new { finished = true, products = nProd, plugins = nPlug });
+        }
+        catch (OperationCanceledException) { try { if (partialZip is not null && File.Exists(partialZip)) File.Delete(partialZip); } catch { } }
+        catch (Exception ex) { try { await send(new { error = ex.Message }); } catch { } }
+    }
+
+    // Raccoglie i campi di un form HTML. I campi array (nome che finisce con []) vengono
+    // inclusi TUTTI (così scarichiamo tutti i prodotti/plugin compatibili); gli altri
+    // checkbox/radio solo se selezionati. Ammette valori multipli per la stessa chiave.
+    static List<KeyValuePair<string, string>> CollectForm(HtmlNode form, string ver)
+    {
+        var list = new List<KeyValuePair<string, string>>();
+        var submitDone = false;
+        foreach (var inp in form.SelectNodes(".//input[@name]") ?? Enumerable.Empty<HtmlNode>())
+        {
+            var name = inp.GetAttributeValue("name", "");
+            if (name.Length == 0) continue;
+            var type = inp.GetAttributeValue("type", "text").ToLowerInvariant();
+            var val  = HtmlEntity.DeEntitize(inp.GetAttributeValue("value", ""));
+            if (type is "checkbox" or "radio")
+            {
+                // Array (es. loadout[...][]) → seleziona TUTTO; altri checkbox → solo se già checked.
+                if (name.EndsWith("[]") || inp.Attributes.Contains("checked"))
+                    list.Add(new(name, val));
+            }
+            else if (type is "submit" or "button")
+            {
+                if (!submitDone) { list.Add(new(name, val)); submitDone = true; }
+            }
+            else list.Add(new(name, val));
+        }
+        foreach (var sel in form.SelectNodes(".//select[@name]") ?? Enumerable.Empty<HtmlNode>())
+        {
+            var name = sel.GetAttributeValue("name", "");
+            var opt  = sel.SelectSingleNode(".//option[@selected]") ?? sel.SelectSingleNode(".//option");
+            if (name.Length > 0 && opt is not null)
+                list.Add(new(name, HtmlEntity.DeEntitize(opt.GetAttributeValue("value", opt.InnerText.Trim()))));
+        }
+        if (!list.Any(k => k.Key == "product_version")) list.Add(new("product_version", ver));
+        return list;
+    }
+
+    // Invio richieste forzando HTTP/2 (tak.gov risponde 421 all'HTTP/1.1): i messaggi
+    // costruiti a mano altrimenti partono in 1.1. Ritenta su 421 transitori.
+    static async Task<HttpResponseMessage> SendResilientAsync(Func<HttpRequestMessage> make)
+    {
+        HttpResponseMessage resp = null!;
+        for (int i = 0; i < 4; i++)
+        {
+            var req = make();
+            req.Version       = System.Net.HttpVersion.Version20;            // FORZA HTTP/2
+            req.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+            resp = await HttpProduct.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            if ((int)resp.StatusCode != 421) return resp;
+            resp.Dispose();
+            await Task.Delay(300 * (i + 1));
+        }
+        return resp;
+    }
+
+    // Riconduce un percorso dello zip a "Plugins/..." o "Products/...", altrimenti null.
+    static string? RemapAtak(string full)
+    {
+        foreach (var key in new[] { "Plugins/", "Products/" })
+        {
+            var i = full.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+            if (i >= 0) return key + full[(i + key.Length)..];
+        }
+        return null;
+    }
+
+    // Elenco di prodotti e plugin estratti in ~/Scaricati/<PRODOTTO>.
+    public static object LoadoutList(string product)
+    {
+        if (!ValidProduct(product)) return new { products = new List<object>(), plugins = new List<object>() };
+        List<object> Listing(string sub)
+        {
+            var d = Path.Combine(LoadoutDir(product), sub);
+            if (!Directory.Exists(d)) return new();
+            return new DirectoryInfo(d).GetFiles("*", SearchOption.AllDirectories)
+                .OrderBy(f => f.Name)
+                .Select(f => (object)new { name = Path.GetRelativePath(d, f.FullName).Replace('\\', '/'), size = f.Length })
+                .ToList();
+        }
+        return new { products = Listing("Products"), plugins = Listing("Plugins"), sdk = Listing("SDK") };
+    }
+
+    // ── TAKX-CIV: installer per versione (download diretti, niente loadout) ─────────
+    // La pagina /products/takx-civ?product_version=<id> espone i file come link
+    // active_storage: installer (a.resource-file-button, con piattaforma e SHA256)
+    // e risorse sviluppatore (javadoc, Offline SDK). Installer → TAKX/Products, resto → TAKX/SDK.
+    const string TAKX = "takx-civ";
+    record TakxFile(string Name, string Url, string Platform, string Size, string? Sha256, string Kind);
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<TakxFile>> _takxCache = new(StringComparer.OrdinalIgnoreCase);
+
+    static string TakxDir(string kind) => Path.Combine(LoadoutDir(TAKX), kind == "installer" ? "Products" : "SDK");
+    static string CleanText(string? s) => Regex.Replace(HtmlEntity.DeEntitize(s ?? ""), @"\s+", " ").Trim();
+
+    public static async Task<IResult> TakxVersionsAsync()
+    {
+        await EnsureAuthAsync();
+        if (!_loggedIn) return Results.Json(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda Accesso." });
+        try
+        {
+            var url  = $"{BASE_URL}/products/{TAKX}";
+            var resp = await HttpProduct.GetAsync(url);
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { error = HttpDiag("TAKX", resp, url) });
+            var doc = new HtmlDocument(); doc.LoadHtml(await resp.Content.ReadAsStringAsync());
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var versions = new List<object>();
+            void Add(string id, string label)
+            {
+                if (!Regex.IsMatch(id, @"^[a-z0-9.\-]+$", RegexOptions.IgnoreCase) || !seen.Add(id)) return;
+                versions.Add(new { id, label = label.Length > 0 ? label : PrettyLoadout(TAKX, id) });
+            }
+            foreach (var o in doc.DocumentNode.SelectNodes("//select[@id='productVersionSelect']/option") ?? Enumerable.Empty<HtmlNode>())
+                Add(o.GetAttributeValue("value", ""), CleanText(o.InnerText));
+            // Fallback: menu a tendina della barra in alto (data-value="takx-civ-5-8-0").
+            foreach (var a in doc.DocumentNode.SelectNodes("//a[@data-value]") ?? Enumerable.Empty<HtmlNode>())
+                Add(a.GetAttributeValue("data-value", ""), "TAKX-CIV " + CleanText(a.InnerText));
+            return Results.Json(new { versions });
+        }
+        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+    }
+
+    static async Task<(List<TakxFile>? files, string? error)> FetchTakxFilesAsync(string ver)
+    {
+        var url  = $"{BASE_URL}/products/{TAKX}?product_version={ver}";
+        var resp = await HttpProduct.GetAsync(url);
+        if (!resp.IsSuccessStatusCode) return (null, HttpDiag("TAKX", resp, url));
+        var doc = new HtmlDocument(); doc.LoadHtml(await resp.Content.ReadAsStringAsync());
+
+        var list = new List<TakxFile>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var a in doc.DocumentNode.SelectNodes("//a[@href]") ?? Enumerable.Empty<HtmlNode>())
+        {
+            var href = HtmlEntity.DeEntitize(a.GetAttributeValue("href", ""));
+            if (!href.Contains("/rails/active_storage/")) continue;
+            var fn = Path.GetFileName(System.Net.WebUtility.UrlDecode(href.Split('?')[0]));
+            if (fn.Length == 0 || fn.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) continue;
+            if (Regex.IsMatch(fn, @"\.(jpe?g|png|gif|svg|webp)$", RegexOptions.IgnoreCase)) continue;
+            if (!seen.Add(fn)) continue;
+
+            var installer = a.GetAttributeValue("class", "").Contains("resource-file-button");
+            // Contenitore del file: per gli installer il genitore (anchor + riga checksum),
+            // per le risorse sviluppatore il riquadro due livelli sopra (nome + dimensione).
+            var box = installer ? a.ParentNode : a.ParentNode?.ParentNode;
+
+            var platform = installer ? CleanText(a.SelectSingleNode(".//strong")?.InnerText) : "";
+            if (platform.Length == 0)
+                platform = fn.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || fn.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ? "Windows"
+                         : Regex.IsMatch(fn, @"\.(sh|deb|rpm|run)$", RegexOptions.IgnoreCase) ? "Linux"
+                         : Regex.IsMatch(fn, @"\.(dmg|pkg)$", RegexOptions.IgnoreCase) ? "macOS"
+                         : installer ? "" : "Sviluppatori";
+
+            var small = CleanText((box ?? a).SelectSingleNode(".//small")?.InnerText);
+            var mSize = Regex.Match(small, @"\[([^\]]+)\]");
+            if (!mSize.Success) mSize = Regex.Match(small, @"([\d.,]+\s*[KMGT]?B)\b");
+            var size = mSize.Success ? mSize.Groups[1].Value : "";
+
+            string? sha = null;
+            foreach (var sp in box?.SelectNodes(".//span[@title]") ?? Enumerable.Empty<HtmlNode>())
+            {
+                var t = sp.GetAttributeValue("title", "").Trim();
+                if (Regex.IsMatch(t, "^[0-9a-fA-F]{64}$")) { sha = t.ToLowerInvariant(); break; }
+            }
+            list.Add(new TakxFile(fn, href.StartsWith("http") ? href : $"{BASE_URL}{href}",
+                                  platform, size, sha, installer ? "installer" : "sdk"));
+        }
+        _takxCache[ver] = list;
+        return (list, null);
+    }
+
+    public static async Task<IResult> TakxFilesAsync(string? version)
+    {
+        var ver = Regex.IsMatch(version ?? "", @"^[a-z0-9.\-]+$", RegexOptions.IgnoreCase) ? version! : "";
+        if (ver.Length == 0) return Results.Json(new { error = "Versione non valida." });
+        await EnsureAuthAsync();
+        if (!_loggedIn) return Results.Json(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda Accesso." });
+        try
+        {
+            var (files, err) = await FetchTakxFilesAsync(ver);
+            if (err is not null) return Results.Json(new { error = err });
+            var hostPlatform = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsLinux() ? "Linux" : OperatingSystem.IsMacOS() ? "macOS" : "";
+            return Results.Json(new
+            {
+                files = files!.Select(f =>
+                {
+                    var fi = new FileInfo(Path.Combine(TakxDir(f.Kind), f.Name));
+                    return new
+                    {
+                        name = f.Name, platform = f.Platform, size = f.Size, sha256 = f.Sha256, kind = f.Kind,
+                        rel        = (f.Kind == "installer" ? "Products/" : "SDK/") + f.Name,
+                        downloaded = fi.Exists, localSize = fi.Exists ? fi.Length : 0,
+                        host       = f.Platform.Equals(hostPlatform, StringComparison.OrdinalIgnoreCase),
+                    };
+                })
+                .OrderByDescending(f => f.kind == "installer").ThenByDescending(f => f.host)
+                .ToList(),
+            });
+        }
+        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+    }
+
+    // Scarica un file TAKX (installer o risorsa) con avanzamento SSE e verifica SHA256.
+    public static async Task TakxDownloadSseAsync(HttpContext ctx, string? version, string? file)
+    {
+        var send = BeginSse(ctx);
+        var ver = Regex.IsMatch(version ?? "", @"^[a-z0-9.\-]+$", RegexOptions.IgnoreCase) ? version! : "";
+        if (ver.Length == 0) { await send(new { error = "Versione non valida." }); return; }
+        await EnsureAuthAsync();
+        if (!_loggedIn) { await send(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda Accesso." }); return; }
+
+        string? part = null;
+        var token = ctx.RequestAborted;   // si attiva se il client preme Stop
+        try
+        {
+            if (!_takxCache.TryGetValue(ver, out var files))
+            {
+                (files, var err) = await FetchTakxFilesAsync(ver);
+                if (err is not null) { await send(new { error = err }); return; }
+            }
+            // Solo file elencati da tak.gov per quella versione (niente URL arbitrari).
+            var f = files!.FirstOrDefault(x => x.Name == file);
+            if (f is null) { await send(new { error = "File non presente per questa versione." }); return; }
+
+            var dir = TakxDir(f.Kind);
+            Directory.CreateDirectory(dir);
+            var dest = Path.Combine(dir, f.Name);
+            part = dest + ".part";
+            await send(new { line = $"Scarico {f.Name}" + (f.Sha256 is null ? "" : " (verifica SHA256)") });
+
+            using var resp = await HttpProduct.GetAsync(f.Url, HttpCompletionOption.ResponseHeadersRead, token);
+            if (!resp.IsSuccessStatusCode) { await send(new { error = HttpDiag("Download TAKX", resp, f.Url) }); return; }
+            var ct = resp.Content.Headers.ContentType?.MediaType ?? "";
+            if (ct.Contains("html")) { await send(new { error = $"tak.gov ha risposto HTML ({ct}) invece del file: sessione scaduta?" }); return; }
+
+            var total = resp.Content.Headers.ContentLength ?? -1L;
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            long done = 0;
+            await using (var s = await resp.Content.ReadAsStreamAsync(token))
+            await using (var fs = File.Create(part))
+            {
+                var buf = new byte[65536]; long last = 0, lastB = 0;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                double lastT = 0, ema = 0; bool emaInit = false;
+                int r;
+                while ((r = await s.ReadAsync(buf, token)) > 0)
+                {
+                    await fs.WriteAsync(buf.AsMemory(0, r), token);
+                    sha.AppendData(buf, 0, r);
+                    done += r;
+                    if (done - last > 524288 || done == total)
+                    {
+                        last = done;
+                        var now  = sw.Elapsed.TotalSeconds;
+                        var inst = now > lastT ? (done - lastB) / (now - lastT) : 0;
+                        ema = emaInit ? ema * 0.6 + inst * 0.4 : inst; emaInit = true;
+                        lastT = now; lastB = done;
+                        var eta = ema > 0 && total > done ? (long)((total - done) / ema) : -1;
+                        await send(new { dl = true, done, total, pct = total > 0 ? Math.Min((double)done / total, 1.0) : 0, speed = ema, eta });
+                    }
+                }
+            }
+
+            var hex = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+            if (f.Sha256 is not null && hex != f.Sha256)
+            {
+                File.Delete(part);
+                await send(new { error = $"SHA256 non corrisponde (atteso {f.Sha256}, ottenuto {hex}): file eliminato." });
+                return;
+            }
+            File.Move(part, dest, true);
+            part = null;
+            if (!OperatingSystem.IsWindows() && f.Name.EndsWith(".sh", StringComparison.OrdinalIgnoreCase))
+                try { File.SetUnixFileMode(dest, File.GetUnixFileMode(dest) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute); } catch { }
+            await send(new { line = f.Sha256 is null ? $"SHA256: {hex} (nessun checksum pubblicato)" : $"✓ SHA256 verificato: {hex}" });
+            await send(new { finished = true, path = dest, size = done, sha256 = hex, verified = f.Sha256 is not null });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { try { await send(new { error = ex.Message }); } catch { } }
+        finally { try { if (part is not null && File.Exists(part)) File.Delete(part); } catch { } }
+    }
+
+    // Elimina un file estratto in ~/Scaricati/<PRODOTTO> (es. "Plugins/...apk").
+    public static IResult LoadoutDelete(LoadoutDelDto? dto)
+    {
+        if (!ValidProduct(dto?.Product)) return Results.Json(new { ok = false, error = "Prodotto non valido." });
+        var rel = (dto!.Name ?? "").Replace('\\', '/').Trim();
+        if (rel.Length == 0 || rel.Contains("..")) return Results.Json(new { ok = false, error = "Percorso non valido." });
+        var baseDir = Path.GetFullPath(LoadoutDir(dto.Product!));
+        var full = Path.GetFullPath(Path.Combine(baseDir, rel));
+        if (!full.StartsWith(baseDir + Path.DirectorySeparatorChar))
+            return Results.Json(new { ok = false, error = "Percorso fuori dalla cartella prodotto." });
+        try
+        {
+            var existed = File.Exists(full);
+            if (existed) File.Delete(full);
+            return Results.Json(new { ok = true, deleted = existed });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    // Elimina il pacchetto scaricato e lo rimuove anche dal Cestino.
+    public static IResult DeletePackage(NameDto? dto)
+    {
+        var name = Path.GetFileName(dto?.Name ?? "");
+        if (string.IsNullOrEmpty(name)) return Results.Json(new { ok = false, error = "Nome file non valido." });
+        var dest = Path.Combine(DownloadDir(), name);
+        try
+        {
+            var existed = File.Exists(dest);
+            if (existed) File.Delete(dest);
+            PurgeFromTrash(name);
+            return Results.Json(new { ok = true, deleted = existed });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    // Tipo di pacchetto installabile su questo host (.deb su Debian/Ubuntu, .rpm su RHEL).
+    static string HostPkgExt()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            if (File.Exists("/usr/bin/dpkg") || File.Exists("/bin/dpkg")) return ".deb";
+            if (File.Exists("/usr/bin/rpm")  || File.Exists("/bin/rpm"))  return ".rpm";
+        }
+        return "";
+    }
+
+    // Inizializza una risposta SSE e restituisce la funzione per inviare eventi.
+    static Func<object, Task> BeginSse(HttpContext ctx)
+    {
+        ctx.Response.Headers.Append("Content-Type", "text/event-stream");
+        ctx.Response.Headers.Append("Cache-Control", "no-cache");
+        return async o =>
+        {
+            await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(o, JsonWeb)}\n\n");
+            await ctx.Response.Body.FlushAsync();
+        };
+    }
+
+    // Esegue un comando shell come root (diretto se root, altrimenti sudo -S con password
+    // da stdin) e ne trasmette l'output riga per riga in SSE.
+    static async Task RunShellAsync(Func<object, Task> send, string payload)
+    {
+        var root = Environment.IsPrivilegedProcess;
+        if (!root && _sudoPw is null && !OperatingSystem.IsWindows())
+        {
+            await send(new { error = "Permessi insufficienti: inserisci la password sudo nel pannello, "
+                                   + "oppure avvia l'app come root (./takupdater.sh)." });
+            return;
+        }
+
+        await send(new { line = (root || OperatingSystem.IsWindows() ? "$ " : "$ sudo ") + payload });
+        var wrapped   = $"({payload}) 2>&1";
+        var needStdin = !OperatingSystem.IsWindows() && !root;
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError  = true,
+                RedirectStandardInput  = needStdin,
+                UseShellExecute        = false,
+            };
+            if (OperatingSystem.IsWindows())
+            { psi.FileName = "cmd.exe"; psi.ArgumentList.Add("/c"); psi.ArgumentList.Add(payload); }
+            else if (root)
+            { psi.FileName = "/bin/bash"; psi.ArgumentList.Add("-c"); psi.ArgumentList.Add(wrapped); }
+            else
+            { psi.FileName = "sudo"; foreach (var a in new[] { "-S", "-p", "", "/bin/bash", "-c", wrapped }) psi.ArgumentList.Add(a); }
+
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            if (needStdin)
+            {
+                if (_sudoPw is not null) await proc.StandardInput.WriteLineAsync(_sudoPw);
+                proc.StandardInput.Close();
+            }
+
+            string? line;
+            while ((line = await proc.StandardOutput.ReadLineAsync()) is not null)
+                await send(new { line });
+            var errTail = await proc.StandardError.ReadToEndAsync();
+            if (!string.IsNullOrWhiteSpace(errTail))
+                foreach (var l in errTail.Replace("\r", "").Split('\n'))
+                    if (l.Length > 0) await send(new { line = l });
+            await proc.WaitForExitAsync();
+            await send(new { finished = true, exit = proc.ExitCode });
+        }
+        catch (Exception ex) { await send(new { error = ex.Message }); }
+    }
+
+    // ── Installazione del pacchetto scaricato, con output shell in streaming (SSE) ──
+    public static async Task InstallSseAsync(HttpContext ctx, string file)
+    {
+        var send = BeginSse(ctx);
+        var name = Path.GetFileName(file ?? "");
+        if (string.IsNullOrEmpty(name) || name != file) { await send(new { error = "Nome file non valido." }); return; }
+        var dest = Path.Combine(DownloadDir(), name);
+        if (!File.Exists(dest)) { await send(new { error = "File non trovato in ~/Scaricati." }); return; }
+
+        var f = name.ToLowerInvariant();
+        if (!f.EndsWith(".deb") && !f.EndsWith(".rpm"))
+        { await send(new { error = "Tipo non installabile automaticamente (solo .deb/.rpm)." }); return; }
+
+        var payload = f.EndsWith(".deb")
+            ? $"apt-get update || true; apt-get install -y -- \"{dest}\""
+            : $"dnf install -y -- \"{dest}\"";
+        await RunShellAsync(send, payload);
+    }
+
+    // ── Riavvio del servizio TAK Server (poi l'utente rilegge la versione) ──────────
+    public static async Task RestartSseAsync(HttpContext ctx)
+    {
+        var send    = BeginSse(ctx);
+        var service = Environment.GetEnvironmentVariable("TAK_SERVICE");
+        if (string.IsNullOrEmpty(service)) service = "takserver";
+        await RunShellAsync(send, $"systemctl restart {service}");
+    }
+
+    // ── Download con avanzamento (SSE) ────────────────────────────────────────────
+    public static async Task DownloadSseAsync(HttpContext ctx, int index)
+    {
+        var res = ctx.Response;
+        res.Headers.Append("Content-Type", "text/event-stream");
+        res.Headers.Append("Cache-Control", "no-cache");
+
+        async Task Send(object o)
+        {
+            await res.WriteAsync($"data: {JsonSerializer.Serialize(o, JsonWeb)}\n\n");
+            await res.Body.FlushAsync();
+        }
+
+        if (!_loggedIn)                         { await Send(new { error = "Non autenticato." }); return; }
+        if (index < 0 || index >= _packages.Count) { await Send(new { error = "Pacchetto non valido." }); return; }
+
+        var pkg   = _packages[index];
+        var dest  = Path.Combine(DownloadDir(), pkg.Filename);
+        var token = ctx.RequestAborted;   // si attiva se il client preme Stop (chiude la connessione)
+        try
+        {
+            using var resp = await HttpProduct.GetAsync(pkg.Url, HttpCompletionOption.ResponseHeadersRead, token);
+            resp.EnsureSuccessStatusCode();
+            var total = resp.Content.Headers.ContentLength ?? -1L;
+            var buf   = new byte[65536];
+            long done = 0, lastReport = 0, lastB = 0;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double lastT = 0, ema = 0; bool emaInit = false;
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(token);
+            await using var file   = File.Create(dest);
+            int read;
+            while ((read = await stream.ReadAsync(buf, token)) > 0)
+            {
+                await file.WriteAsync(buf.AsMemory(0, read), token);
+                done += read;
+                if (done - lastReport > 262144 || done == total)
+                {
+                    lastReport = done;
+                    var now  = sw.Elapsed.TotalSeconds;
+                    var inst = now > lastT ? (done - lastB) / (now - lastT) : 0;
+                    ema = emaInit ? ema * 0.6 + inst * 0.4 : inst; emaInit = true;
+                    lastT = now; lastB = done;
+                    var eta = ema > 0 && total > done ? (long)((total - done) / ema) : -1;
+                    await Send(new { done, total, pct = total > 0 ? (double)done / total : 0, speed = ema, eta });
+                }
+            }
+            await Send(new { finished = true, path = dest, size = done });
+        }
+        catch (OperationCanceledException) { try { if (File.Exists(dest)) File.Delete(dest); } catch { } }
+        catch (Exception ex) { try { await Send(new { error = ex.Message }); } catch { } }
+    }
+
+    // ── Estrazione seed dal testo del QR (senza interazione console) ───────────────
+    static (string? seed, string? error) ExtractSeed(string qrText)
+    {
+        if (qrText.StartsWith("otpauth-migration://"))
+        {
+            var entries = ParseGoogleAuthMigration(qrText);
+            if (entries.Count == 0) return (null, "Nessun account trovato nel QR.");
+            var e = entries.FirstOrDefault(x =>
+                x.Issuer.Contains("TAK", StringComparison.OrdinalIgnoreCase) ||
+                x.Name.Contains("tak.gov", StringComparison.OrdinalIgnoreCase));
+            if (e is null)
+            {
+                if (entries.Count == 1) e = entries[0];
+                else return (null, "Il QR contiene più account: esporta solo quello di tak.gov.");
+            }
+            return (e.Secret, null);
+        }
+        if (qrText.StartsWith("otpauth://totp/"))
+        {
+            var s = ExtractSeedFromOtpauth(qrText);
+            return s is not null ? (s, null) : (null, "Seed non trovato nel QR.");
+        }
+        return (null, "QR non riconosciuto (atteso un account/migrazione Google Authenticator).");
+    }
+
+    static bool IsValidBase32Seed(string seed)
+    {
+        try { _ = new Totp(Base32Encoding.ToBytes(seed.Replace(" ", "").ToUpper())).ComputeTotp(); return true; }
+        catch { return false; }
+    }
+
+    // ── Parsing protobuf migrazione Google Authenticator ───────────────────────────
+    static List<OtpEntry> ParseGoogleAuthMigration(string url)
+    {
+        var dataB64 = System.Web.HttpUtility.ParseQueryString(new Uri(url).Query)["data"] ?? "";
+        var raw     = Convert.FromBase64String(dataB64);
+        var entries = new List<OtpEntry>();
+        int pos = 0;
+        while (pos < raw.Length)
+        {
+            var (tag, p1) = ReadVarint(raw, pos); pos = p1;
+            int field = tag >> 3, wire = tag & 0x7;
+            if (wire == 2)
+            {
+                var (val, p2) = ReadLenDelim(raw, pos); pos = p2;
+                if (field == 1)
+                {
+                    var (secret, name, issuer) = ParseOtpParams(val);
+                    if (secret is not null)
+                        entries.Add(new OtpEntry(Base32Encoding.ToString(secret).TrimEnd('='), name ?? "", issuer ?? ""));
+                }
+            }
+            else if (wire == 0) { var (_, p2) = ReadVarint(raw, pos); pos = p2; }
+            else break;
+        }
+        return entries;
+    }
+
+    static (byte[]? secret, string? name, string? issuer) ParseOtpParams(byte[] data)
+    {
+        byte[]? secret = null; string? name = null, issuer = null;
+        int pos = 0;
+        while (pos < data.Length)
+        {
+            var (tag, p1) = ReadVarint(data, pos); pos = p1;
+            int field = tag >> 3, wire = tag & 0x7;
+            if (wire == 2)
+            {
+                var (val, p2) = ReadLenDelim(data, pos); pos = p2;
+                if (field == 1) secret = val;
+                else if (field == 2) name   = Encoding.UTF8.GetString(val);
+                else if (field == 3) issuer = Encoding.UTF8.GetString(val);
+            }
+            else if (wire == 0) { var (_, p2) = ReadVarint(data, pos); pos = p2; }
+            else break;
+        }
+        return (secret, name, issuer);
+    }
+
+    static (int val, int pos) ReadVarint(byte[] d, int p)
+    {
+        int result = 0, shift = 0;
+        while (p < d.Length) { byte b = d[p++]; result |= (b & 0x7F) << shift; if ((b & 0x80) == 0) break; shift += 7; }
+        return (result, p);
+    }
+
+    static (byte[] val, int pos) ReadLenDelim(byte[] d, int p)
+    { var (len, p2) = ReadVarint(d, p); return (d[p2..(p2 + len)], p2 + len); }
+
+    static string? ExtractSeedFromOtpauth(string url)
+    {
+        var m = Regex.Match(url, @"secret=([A-Z2-7]+)", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    static string HttpDiag(string step, HttpResponseMessage resp, string url)
+    {
+        Console.WriteLine($"[✗] {step}: HTTP {(int)resp.StatusCode} {resp.StatusCode} (HTTP/{resp.Version}) → {url}");
+        return $"{step}: tak.gov ha risposto {(int)resp.StatusCode} {resp.StatusCode} (HTTP/{resp.Version}).";
+    }
+
+    static string ParseFormAction(string html)
+    {
+        var doc = new HtmlDocument(); doc.LoadHtml(html);
+        var form = doc.DocumentNode.SelectSingleNode("//form[@method='post']")
+                   ?? throw new Exception("Form di login non trovato.");
+        var action = form.GetAttributeValue("action", "");
+        return string.IsNullOrEmpty(action) ? throw new Exception("Action del form vuota.") : action;
+    }
+
+    // ── Configurazione cifrata ─────────────────────────────────────────────────────
+    static EncryptedConfig? ReadEnc()
+    {
+        if (!File.Exists(ConfigPath)) return null;
+        try { return JsonSerializer.Deserialize<EncryptedConfig>(File.ReadAllText(ConfigPath)); }
+        catch { return null; }
+    }
+
+    static void Save(EncryptedConfig enc) =>
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(enc, new JsonSerializerOptions { WriteIndented = true }));
+
+    static (string? user, bool hasSeed) PeekConfig()
+    {
+        var enc = ReadEnc();
+        if (enc is null) return (null, false);
+        try
+        {
+            var key = GetMachineKey();
+            var u   = string.IsNullOrEmpty(enc.Username) ? null : Decrypt(enc.Username, key);
+            return (u, !string.IsNullOrEmpty(enc.TotpSeed));
+        }
+        catch { return (null, false); }
+    }
+
+    static (string? user, string? pass, string? seed) LoadCreds()
+    {
+        var enc = ReadEnc();
+        if (enc is null) return (null, null, null);
+        try
+        {
+            var key = GetMachineKey();
+            var u = string.IsNullOrEmpty(enc.Username) ? null : Decrypt(enc.Username, key);
+            var p = string.IsNullOrEmpty(enc.Password) ? null : Decrypt(enc.Password, key);
+            var s = string.IsNullOrEmpty(enc.TotpSeed) ? null : Decrypt(enc.TotpSeed, key);
+            return (u, p, s);
+        }
+        catch { return (null, null, null); }
+    }
+
+    // ── Versione installata e confronto ────────────────────────────────────────────
+    public static object GetInstalled()
+    {
+        var (v, src) = ResolveInstalled();
+        return new { version = v ?? "", source = src };
+    }
+
+    public static IResult SetInstalled(InstalledDto? dto)
+    {
+        var enc    = ReadEnc() ?? new EncryptedConfig("", "", null);
+        var manual = dto?.Version?.Trim();
+        var path   = dto?.Path?.Trim();
+        enc = enc with
+        {
+            VersionManual = string.IsNullOrEmpty(manual) ? null : manual,
+            VersionFile   = string.IsNullOrEmpty(path) ? enc.VersionFile : path,
+        };
+        Save(enc);
+        var (v, src) = ResolveInstalled();
+        return Results.Json(new { ok = true, version = v ?? "", source = src });
+    }
+
+    static (string? version, string source) ResolveInstalled()
+    {
+        var enc = ReadEnc();
+        // 1) Override manuale
+        if (!string.IsNullOrEmpty(enc?.VersionManual)) return (enc!.VersionManual, "manuale");
+
+        // 2) version.txt (default /opt/tak/version.txt o percorso configurato)
+        var vfile = string.IsNullOrEmpty(enc?.VersionFile) ? "/opt/tak/version.txt" : enc!.VersionFile!;
+        try
+        {
+            if (File.Exists(vfile))
+            {
+                var line = File.ReadLines(vfile).FirstOrDefault()?.Trim();
+                if (!string.IsNullOrEmpty(line)) return (line, vfile);
+            }
+        }
+        catch { }
+
+        // 3) Fallback: grep dei log TAK per "TAK Server version"
+        var baseDir = string.IsNullOrEmpty(enc?.VersionFile)
+            ? "/opt/tak"
+            : (Path.GetDirectoryName(enc!.VersionFile!) ?? "/opt/tak");
+        var logsDir  = Path.Combine(baseDir, "logs");
+        var fromLog  = ScanLogsForVersion(logsDir);
+        if (fromLog is not null) return (fromLog, logsDir + " (log)");
+
+        return (null, "non rilevata");
+    }
+
+    // Cerca "TAK Server version" nei log e restituisce la versione della riga col
+    // timestamp PIÙ RECENTE (a ogni avvio TAK la riscrive, quindi serve l'ultima).
+    static string? ScanLogsForVersion(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return null;
+            var bestTime = DateTime.MinValue;
+            string? bestVer = null;
+            foreach (var fi in new DirectoryInfo(dir).GetFiles("*.log", SearchOption.AllDirectories))
+            {
+                foreach (var line in File.ReadLines(fi.FullName))
+                {
+                    if (line.IndexOf("TAK Server version", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    var pv = ParseVer(line);
+                    if (!pv.HasValue) continue;
+
+                    // Timestamp a inizio riga, es. "2026-06-17-06:15:35.010"
+                    var tok = line.Split(' ', 2)[0];
+                    if (!DateTime.TryParseExact(tok, "yyyy-MM-dd-HH:mm:ss.fff",
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.None, out var ts))
+                        ts = fi.LastWriteTime;   // fallback se il formato del log cambia
+
+                    if (ts >= bestTime) { bestTime = ts; bestVer = $"{pv.Value.maj}.{pv.Value.min}-RELEASE{pv.Value.rel}"; }
+                }
+            }
+            return bestVer;
+        }
+        catch { return null; }
+    }
+
+    // Estrae (major, minor, release) da stringhe tipo "5.7-RELEASE-14" o "...RELEASE43...".
+    static (int maj, int min, int rel)? ParseVer(string s)
+    {
+        var m = Regex.Match(s, @"(\d+)\.(\d+)\D*RELEASE\D*?(\d+)", RegexOptions.IgnoreCase);
+        return m.Success
+            ? (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value))
+            : null;
+    }
+
+    static int CompareVer((int maj, int min, int rel) a, (int maj, int min, int rel) b)
+    {
+        if (a.maj != b.maj) return a.maj.CompareTo(b.maj);
+        if (a.min != b.min) return a.min.CompareTo(b.min);
+        return a.rel.CompareTo(b.rel);
+    }
+
+    public static void Reset()
+    {
+        var path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".takupdater", "config.json");
+        if (File.Exists(path)) File.Delete(path);
+    }
+
+    static byte[] GetMachineKey()
+    {
+        string id = "";
+        foreach (var p in new[] { "/etc/machine-id", "/var/lib/dbus/machine-id" })
+            if (File.Exists(p)) { id = File.ReadAllText(p).Trim(); break; }
+        if (string.IsNullOrEmpty(id)) id = Environment.MachineName + Environment.UserName;
+        return SHA256.HashData(Encoding.UTF8.GetBytes(id + "takupdater-salt-v1"));
+    }
+
+    static string Encrypt(string text, byte[] key)
+    {
+        using var aes = Aes.Create(); aes.Key = key; aes.GenerateIV();
+        using var enc = aes.CreateEncryptor();
+        var plain  = Encoding.UTF8.GetBytes(text);
+        var cipher = enc.TransformFinalBlock(plain, 0, plain.Length);
+        var result = new byte[aes.IV.Length + cipher.Length];
+        aes.IV.CopyTo(result, 0); cipher.CopyTo(result, aes.IV.Length);
+        return Convert.ToBase64String(result);
+    }
+
+    static string Decrypt(string b64, byte[] key)
+    {
+        var data = Convert.FromBase64String(b64);
+        using var aes = Aes.Create(); aes.Key = key; aes.IV = data[..16];
+        using var dec = aes.CreateDecryptor();
+        return Encoding.UTF8.GetString(dec.TransformFinalBlock(data[16..], 0, data.Length - 16));
+    }
+
+    // ── Sicurezza: token d'accesso + HTTPS self-signed ──────────────────────────────
+    public static bool AuthEnabled = true;
+    public static string AccessToken { get; } =
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+
+    public static IResult Authenticate(HttpContext ctx, AuthDto? dto)
+    {
+        var pw  = dto?.Password ?? "";
+        var enc = ReadEnc();
+        var ok  = pw == AccessToken
+                  || (!string.IsNullOrEmpty(enc?.AccessPasswordHash) && Sha256Hex(pw) == enc!.AccessPasswordHash);
+        if (!ok) return Results.Json(new { ok = false });
+        ctx.Response.Cookies.Append("tak_auth", AccessToken,
+            new CookieOptions { HttpOnly = true, Secure = true, SameSite = SameSiteMode.Lax });
+        return Results.Json(new { ok = true });
+    }
+
+    public static IResult SetAccessPassword(AuthDto? dto)
+    {
+        var pw = (dto?.Password ?? "").Trim();
+        if (pw.Length < 4) return Results.Json(new { ok = false, error = "Password troppo corta (minimo 4 caratteri)." });
+        var enc = ReadEnc() ?? new EncryptedConfig("", "", null);
+        Save(enc with { AccessPasswordHash = Sha256Hex(pw) });
+        return Results.Json(new { ok = true });
+    }
+
+    static string Sha256Hex(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
+
+    // ── Protezione area riservata ────────────────────────────────────────────────
+    // File separato dalla config: per il reset di emergenza basta eliminarlo, senza
+    // perdere credenziali tak.gov / seed. Contiene solo un hash salato (PBKDF2),
+    // quindi è sicuro anche in chiaro.
+    static string ProtectPath => Path.Combine(Path.GetDirectoryName(ConfigPath)!, "protect.json");
+    static readonly HashSet<string> _unlockTokens = new();   // sessioni sbloccate (in RAM)
+
+    // Endpoint riservati (prefisso path). Tutto il resto è pubblico.
+    static readonly string[] RestrictedPrefixes =
+    {
+        "/api/credentials", "/api/seed", "/api/login", "/api/otp", "/api/installed",
+        "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
+        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/install", "/api/restart",
+        "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
+        "/api/tak", "/api/quit",
+    };
+    public static bool IsRestrictedPath(string path) =>
+        RestrictedPrefixes.Any(p => path.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+
+    static Protection? ReadProtection()
+    {
+        if (!File.Exists(ProtectPath)) return null;
+        try { return JsonSerializer.Deserialize<Protection>(File.ReadAllText(ProtectPath)); }
+        catch { return null; }
+    }
+    static void WriteProtection(Protection p) =>
+        File.WriteAllText(ProtectPath, JsonSerializer.Serialize(p, new JsonSerializerOptions { WriteIndented = true }));
+    static void DeleteProtection() { try { if (File.Exists(ProtectPath)) File.Delete(ProtectPath); } catch { } }
+
+    static (string salt, string hash) HashPw(string pw, string? saltB64 = null)
+    {
+        var salt = saltB64 is not null ? Convert.FromBase64String(saltB64) : RandomNumberGenerator.GetBytes(16);
+        var hash = Rfc2898DeriveBytes.Pbkdf2(Encoding.UTF8.GetBytes(pw), salt, 200_000, HashAlgorithmName.SHA256, 32);
+        return (Convert.ToBase64String(salt), Convert.ToBase64String(hash));
+    }
+    static bool VerifyPw(string pw, string? saltB64, string? hashB64)
+    {
+        if (string.IsNullOrEmpty(saltB64) || string.IsNullOrEmpty(hashB64)) return false;
+        try
+        {
+            var (_, h) = HashPw(pw, saltB64);
+            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(h), Convert.FromBase64String(hashB64));
+        }
+        catch { return false; }
+    }
+
+    static string NewToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+    static void SetUnlockCookie(HttpContext ctx, string tok) =>
+        ctx.Response.Cookies.Append("tak_unlock", tok,
+            new CookieOptions { HttpOnly = true, Secure = true, SameSite = SameSiteMode.Lax });
+
+    public static bool IsUnlocked(HttpContext ctx)
+    {
+        if (ReadProtection() is null) return true;   // sito non protetto → tutto aperto
+        var c = ctx.Request.Cookies["tak_unlock"];
+        return c is not null && _unlockTokens.Contains(c);
+    }
+
+    static string? MaskEmail(string? e)
+    {
+        if (string.IsNullOrEmpty(e) || !e.Contains('@')) return null;
+        var parts = e.Split('@'); var n = parts[0];
+        var masked = n.Length <= 2 ? n[..1] + "*" : n[..1] + new string('*', n.Length - 2) + n[^1..];
+        return masked + "@" + parts[1];
+    }
+
+    public static object ProtectState(HttpContext ctx)
+    {
+        var p = ReadProtection();
+        return new
+        {
+            isProtected = p is not null,
+            unlocked    = IsUnlocked(ctx),
+            hasEmail    = !string.IsNullOrEmpty(p?.Email),
+            email       = MaskEmail(p?.Email),
+            mailConfigured = SmtpConfigured(),
+            file        = ProtectPath,
+        };
+    }
+
+    public static IResult ProtectEnable(HttpContext ctx, ProtectDto? dto)
+    {
+        var pw = (dto?.Password ?? "").Trim();
+        if (pw.Length < 4) return Results.Json(new { ok = false, error = "Password troppo corta (minimo 4 caratteri)." });
+        var existing = ReadProtection();
+        if (existing is not null && !IsUnlocked(ctx))
+            return Results.Json(new { ok = false, error = "Sblocca prima di modificare la protezione." });
+
+        var (salt, hash) = HashPw(pw);
+        var email = (dto?.Email ?? "").Trim();
+        var keepEmail = email.Length == 0 ? existing?.Email : email;
+        WriteProtection(new Protection(salt, hash, 200_000, string.IsNullOrEmpty(keepEmail) ? null : keepEmail, null, null, 0));
+
+        var tok = NewToken(); _unlockTokens.Add(tok); SetUnlockCookie(ctx, tok);   // auto-sblocco
+        return Results.Json(new { ok = true });
+    }
+
+    public static IResult ProtectDisable(HttpContext ctx)
+    {
+        if (ReadProtection() is null) return Results.Json(new { ok = true });
+        if (!IsUnlocked(ctx)) return Results.Json(new { ok = false, error = "Sblocca prima di rimuovere la protezione." });
+        DeleteProtection(); _unlockTokens.Clear();
+        return Results.Json(new { ok = true });
+    }
+
+    public static IResult Unlock(HttpContext ctx, ProtectDto? dto)
+    {
+        var p = ReadProtection();
+        if (p is null) return Results.Json(new { ok = true });   // non protetto
+        if (!VerifyPw(dto?.Password ?? "", p.Salt, p.Hash))
+            return Results.Json(new { ok = false, error = "Password errata." });
+        var tok = NewToken(); _unlockTokens.Add(tok); SetUnlockCookie(ctx, tok);
+        return Results.Json(new { ok = true });
+    }
+
+    public static IResult Lock(HttpContext ctx)
+    {
+        var c = ctx.Request.Cookies["tak_unlock"];
+        if (c is not null) _unlockTokens.Remove(c);
+        ctx.Response.Cookies.Delete("tak_unlock");
+        return Results.Json(new { ok = true });
+    }
+
+    // Reset: genera un codice (8 esadecimali), lo mostra sulla console del server e lo
+    // scrive in reset-code.txt; lo invia via email se SMTP è configurato.
+    public static IResult ResetRequest()
+    {
+        var p = ReadProtection();
+        if (p is null) return Results.Json(new { ok = false, error = "Il sito non è protetto." });
+
+        var code = Convert.ToHexString(RandomNumberGenerator.GetBytes(4));   // 8 caratteri
+        var (salt, hash) = HashPw(code);
+        var expires = DateTimeOffset.UtcNow.AddMinutes(30).ToUnixTimeSeconds();
+        WriteProtection(p with { ResetSalt = salt, ResetHash = hash, ResetExpiresUnix = expires });
+
+        var codeFile = Path.Combine(Path.GetDirectoryName(ConfigPath)!, "reset-code.txt");
+        try { File.WriteAllText(codeFile, $"Codice di reset TAK Updater: {code}\nValido fino a: {DateTimeOffset.FromUnixTimeSeconds(expires).LocalDateTime}\n"); } catch { }
+        Console.WriteLine($"[RESET] Codice di reset password: {code} (valido 30 minuti). Scritto anche in {codeFile}");
+
+        string? sentTo = null, mailErr = null;
+        if (!string.IsNullOrEmpty(p.Email)) (sentTo, mailErr) = TrySendEmail(p.Email!, code);
+        return Results.Json(new { ok = true, sentTo, mailConfigured = SmtpConfigured(), file = codeFile, mailErr });
+    }
+
+    public static IResult ResetConfirm(HttpContext ctx, ResetDto? dto)
+    {
+        var p = ReadProtection();
+        if (p is null) return Results.Json(new { ok = false, error = "Il sito non è protetto." });
+        if (string.IsNullOrEmpty(p.ResetHash) || p.ResetExpiresUnix < DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+            return Results.Json(new { ok = false, error = "Nessun reset in corso o codice scaduto. Richiedine uno nuovo." });
+        if (!VerifyPw((dto?.Code ?? "").Trim(), p.ResetSalt, p.ResetHash))
+            return Results.Json(new { ok = false, error = "Codice di reset errato." });
+        var np = (dto?.NewPassword ?? "").Trim();
+        if (np.Length < 4) return Results.Json(new { ok = false, error = "Nuova password troppo corta (minimo 4 caratteri)." });
+
+        var (salt, hash) = HashPw(np);
+        WriteProtection(p with { Salt = salt, Hash = hash, ResetSalt = null, ResetHash = null, ResetExpiresUnix = 0 });
+        _unlockTokens.Clear();
+        var tok = NewToken(); _unlockTokens.Add(tok); SetUnlockCookie(ctx, tok);
+        return Results.Json(new { ok = true });
+    }
+
+    static bool SmtpConfigured() => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TAK_SMTP_HOST"));
+    static (string? sentTo, string? err) TrySendEmail(string to, string code)
+    {
+        if (!SmtpConfigured()) return (null, "SMTP non configurato");
+        try
+        {
+            var host = Environment.GetEnvironmentVariable("TAK_SMTP_HOST")!;
+            var port = int.TryParse(Environment.GetEnvironmentVariable("TAK_SMTP_PORT"), out var pp) ? pp : 587;
+            var user = Environment.GetEnvironmentVariable("TAK_SMTP_USER");
+            var pass = Environment.GetEnvironmentVariable("TAK_SMTP_PASS");
+            var from = Environment.GetEnvironmentVariable("TAK_SMTP_FROM") ?? user ?? "noreply@takupdater.local";
+            using var msg = new System.Net.Mail.MailMessage(from, to,
+                "Codice reset TAK Updater", $"Il tuo codice di reset è: {code}\nValido per 30 minuti.");
+            using var cli = new System.Net.Mail.SmtpClient(host, port) { EnableSsl = true };
+            if (!string.IsNullOrEmpty(user)) cli.Credentials = new System.Net.NetworkCredential(user, pass);
+            cli.Send(msg);
+            return (MaskEmail(to), null);
+        }
+        catch (Exception ex) { return (null, ex.Message); }
+    }
+
+    // ── Gestione login TAK Server (API admin :8443) ──────────────────────────────
+    // Client con bypass del certificato server (LAN/ZeroTier). Auth: HTTP Basic
+    // con un utente file-based ROLE_ADMIN. Credenziali salvate cifrate AES-256.
+    static readonly HttpClient TakHttp = MakeTakClient();
+    static HttpClient MakeTakClient()
+    {
+        var handler = new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator,
+        };
+        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+    }
+
+    static string TakBaseUrl()
+    {
+        var u = ReadEnc()?.TakApiUrl;
+        return string.IsNullOrWhiteSpace(u) ? "https://localhost:8443" : u!.TrimEnd('/');
+    }
+    static (string? user, string? pass) TakAdminCreds()
+    {
+        var enc = ReadEnc();
+        if (string.IsNullOrEmpty(enc?.TakAdminUser)) return (null, null);
+        try
+        {
+            var key = GetMachineKey();
+            return (Decrypt(enc!.TakAdminUser!, key),
+                    string.IsNullOrEmpty(enc.TakAdminPass) ? "" : Decrypt(enc.TakAdminPass!, key));
+        }
+        catch { return (null, null); }
+    }
+    static HttpRequestMessage TakReq(HttpMethod m, string path, object? body = null)
+    {
+        var req = new HttpRequestMessage(m, TakBaseUrl() + path);
+        var (u, p) = TakAdminCreds();
+        if (u is not null)
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{u}:{p}")));
+        if (body is not null)
+            req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        return req;
+    }
+    static string Trunc(string s) => string.IsNullOrEmpty(s) ? "" : (s.Length > 300 ? s[..300] + "…" : s);
+
+    public static object TakState()
+    {
+        var (u, _) = TakAdminCreds();
+        return new { configured = u is not null, url = TakBaseUrl(), user = u ?? "" };
+    }
+
+    public static IResult TakSaveConfig(TakConfigDto? dto)
+    {
+        var enc  = ReadEnc() ?? new EncryptedConfig("", "", null);
+        var key  = GetMachineKey();
+        var url  = (dto?.Url ?? "").Trim();
+        var user = (dto?.User ?? "").Trim();
+        var pass = dto?.Pass ?? "";
+
+        var encUser = user.Length > 0 ? Encrypt(user, key) : enc.TakAdminUser;
+        var encPass = pass.Length > 0 ? Encrypt(pass, key) : enc.TakAdminPass;
+        if (string.IsNullOrEmpty(encUser)) return Results.Json(new { ok = false, error = "Username admin obbligatorio." });
+        if (string.IsNullOrEmpty(encPass)) return Results.Json(new { ok = false, error = "Password admin obbligatoria." });
+
+        Save(enc with
+        {
+            TakApiUrl    = url.Length > 0 ? url : enc.TakApiUrl,
+            TakAdminUser = encUser,
+            TakAdminPass = encPass,
+        });
+        return Results.Json(new { ok = true });
+    }
+
+    public static async Task<IResult> TakVersionAsync()
+    {
+        try
+        {
+            var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Get, "/Marti/api/version"));
+            var txt  = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}", body = Trunc(txt) });
+            return Results.Json(new { ok = true, version = txt.Trim() });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    public static async Task<IResult> TakListUsersAsync()
+    {
+        try
+        {
+            var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Get, "/Marti/api/user-management/api/list-users"));
+            var txt  = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}", body = Trunc(txt) });
+            return Results.Json(new { ok = true, users = ExtractUsernames(txt) });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    public static async Task<IResult> TakGroupsAsync()
+    {
+        try
+        {
+            var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Get, "/Marti/api/user-management/api/list-groupnames"));
+            var txt  = await resp.Content.ReadAsStringAsync();
+            var groups = resp.IsSuccessStatusCode ? ExtractStringArray(txt) : new List<string>();
+            if (!groups.Contains("__ANON__")) groups.Insert(0, "__ANON__");
+            return Results.Json(new { ok = true, groups });
+        }
+        catch { return Results.Json(new { ok = true, groups = new[] { "__ANON__" } }); }
+    }
+
+    public static async Task<IResult> TakNewUserAsync(TakUserDto? dto)
+    {
+        var username = (dto?.Username ?? "").Trim();
+        if (username.Length == 0) return Results.Json(new { ok = false, error = "Username obbligatorio." });
+        var password = (dto?.Password ?? "").Trim();
+        if (password.Length == 0) password = GenTakPassword();
+        var perr = TakPasswordError(password);
+        if (perr is not null) return Results.Json(new { ok = false, error = perr });
+        var groups = dto?.Groups is { Length: > 0 } ? dto!.Groups! : new[] { "__ANON__" };
+        var body = new { username, password, groupList = groups, groupListIN = Array.Empty<string>(), groupListOUT = Array.Empty<string>() };
+        try
+        {
+            var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Post, "/Marti/api/user-management/api/new-user", body));
+            var txt  = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}: {Trunc(txt)}" });
+            return Results.Json(new { ok = true, username, password, groups });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    public static async Task<IResult> TakChangePasswordAsync(TakUserDto? dto)
+    {
+        var username = (dto?.Username ?? "").Trim();
+        if (username.Length == 0) return Results.Json(new { ok = false, error = "Username obbligatorio." });
+        var password = (dto?.Password ?? "").Trim();
+        if (password.Length == 0) password = GenTakPassword();
+        var perr = TakPasswordError(password);
+        if (perr is not null) return Results.Json(new { ok = false, error = perr });
+        var body = new { username, password };
+        try
+        {
+            var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Put, "/Marti/api/user-management/api/change-user-password", body));
+            var txt  = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}: {Trunc(txt)}" });
+            return Results.Json(new { ok = true, username, password });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    public static async Task<IResult> TakDeleteUserAsync(string? username)
+    {
+        var u = (username ?? "").Trim();
+        if (u.Length == 0) return Results.Json(new { ok = false, error = "Username obbligatorio." });
+        try
+        {
+            var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Delete,
+                "/Marti/api/user-management/api/delete-user/" + Uri.EscapeDataString(u)));
+            var txt  = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}: {Trunc(txt)}" });
+            return Results.Json(new { ok = true });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+    }
+
+    // Genera una password conforme alla policy TAK (≥15, maiusc/minusc/numero/speciale, no apici/spazi).
+    static string GenTakPassword()
+    {
+        const string lower = "abcdefghijkmnpqrstuvwxyz", upper = "ABCDEFGHJKLMNPQRSTUVWXYZ",
+                     digit = "23456789", special = "-_!@#$%^&*()+=";
+        var all = lower + upper + digit + special;
+        var chars = new List<char>
+        {
+            lower[RandomNumberGenerator.GetInt32(lower.Length)],
+            upper[RandomNumberGenerator.GetInt32(upper.Length)],
+            digit[RandomNumberGenerator.GetInt32(digit.Length)],
+            special[RandomNumberGenerator.GetInt32(special.Length)],
+        };
+        while (chars.Count < 18) chars.Add(all[RandomNumberGenerator.GetInt32(all.Length)]);
+        for (int i = chars.Count - 1; i > 0; i--) { int j = RandomNumberGenerator.GetInt32(i + 1); (chars[i], chars[j]) = (chars[j], chars[i]); }
+        return new string(chars.ToArray());
+    }
+
+    static string? TakPasswordError(string pw)
+    {
+        if (pw.Length < 15)            return "La password deve avere almeno 15 caratteri.";
+        if (!pw.Any(char.IsUpper))     return "Manca una lettera maiuscola.";
+        if (!pw.Any(char.IsLower))     return "Manca una lettera minuscola.";
+        if (!pw.Any(char.IsDigit))     return "Manca un numero.";
+        const string special = "-_!@#$%^&*(){}+=~`|:;<>,./?[]\\";
+        if (!pw.Any(special.Contains)) return "Manca un carattere speciale.";
+        if (pw.Contains('\'') || pw.Contains('"')) return "Non può contenere apici ' o \".";
+        if (pw.Any(char.IsWhiteSpace)) return "Non può contenere spazi.";
+        return null;
+    }
+
+    static List<string> ExtractUsernames(string json)
+    {
+        var r = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var data)) root = data;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in root.EnumerateArray())
+                {
+                    if (el.ValueKind == JsonValueKind.String) r.Add(el.GetString()!);
+                    else if (el.ValueKind == JsonValueKind.Object)
+                        foreach (var name in new[] { "identifier", "username", "userName", "login", "name" })
+                            if (el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String) { r.Add(v.GetString()!); break; }
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+                foreach (var prop in root.EnumerateObject()) r.Add(prop.Name);
+        }
+        catch { }
+        return r.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    static List<string> ExtractStringArray(string json)
+    {
+        var r = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var d)) root = d;
+            if (root.ValueKind == JsonValueKind.Array)
+                foreach (var el in root.EnumerateArray())
+                {
+                    if (el.ValueKind == JsonValueKind.String) r.Add(el.GetString()!);
+                    else if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String) r.Add(n.GetString()!);
+                }
+        }
+        catch { }
+        return r.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static (int port, X509Certificate2 cert) SetupHttps(int preferred)
+    {
+        int port = preferred;
+        for (; port < preferred + 50; port++)
+        {
+            try { var l = new TcpListener(System.Net.IPAddress.Any, port); l.Start(); l.Stop(); break; }
+            catch { }
+        }
+        return (port, BuildSelfSignedCert());
+    }
+
+    static X509Certificate2 BuildSelfSignedCert()
+    {
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest("CN=takupdater", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("localhost");
+        try { san.AddDnsName(Environment.MachineName); } catch { }
+        san.AddIpAddress(System.Net.IPAddress.Loopback);
+        foreach (var ip in LocalIPv4()) san.AddIpAddress(ip);
+        req.CertificateExtensions.Add(san.Build());
+        req.CertificateExtensions.Add(
+            new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
+
+        var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        // Export/reimport in PFX: serve a Kestrel per usare la chiave privata effimera.
+        return new X509Certificate2(cert.Export(X509ContentType.Pfx), (string?)null, X509KeyStorageFlags.Exportable);
+    }
+
+    static List<System.Net.IPAddress> LocalIPv4()
+    {
+        var list = new List<System.Net.IPAddress>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !System.Net.IPAddress.IsLoopback(ua.Address))
+                        list.Add(ua.Address);
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    public static void PrintAccessInfo(int port)
+    {
+        var q = AuthEnabled ? $"/takupdater/?token={AccessToken}" : "/takupdater/";
+        Console.WriteLine();
+        Console.WriteLine(AuthEnabled
+            ? "[→] App accessibile via HTTPS (LAN) — richiede il token/password d'accesso:"
+            : "[→] App accessibile via HTTPS (LAN):");
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"    Locale : https://localhost:{port}{q}");
+        foreach (var ip in LocalIPv4())
+            Console.WriteLine($"    LAN    : https://{ip}:{port}{q}");
+        Console.ResetColor();
+        Console.WriteLine("    Certificato autofirmato: il browser mostrerà un avviso da accettare una volta.");
+        Console.WriteLine("    Ctrl+C per uscire.");
+    }
+
+    public static void OpenBrowser(string url)
+    {
+        if (Environment.GetEnvironmentVariable("TAKUPDATER_NO_OPEN") == "1") return;  // headless / SSH
+        try
+        {
+            if (OperatingSystem.IsWindows())
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            else if (OperatingSystem.IsLinux())
+                System.Diagnostics.Process.Start("xdg-open", url);
+            else if (OperatingSystem.IsMacOS())
+                System.Diagnostics.Process.Start("open", url);
+        }
+        catch { /* l'utente può aprire l'URL manualmente */ }
+    }
+
+    public static void Shutdown(WebApplication app)
+    {
+        _ = Task.Run(async () => { await Task.Delay(300); app.Lifetime.StopApplication(); });
+    }
+
+    // Serve il logo se presente accanto all'eseguibile o nella cartella di lavoro.
+    public static IResult ServeLogo()
+    {
+        foreach (var p in new[] { Path.Combine(AppContext.BaseDirectory, "logo.png"), "logo.png" })
+            if (File.Exists(p)) return Results.File(p, "image/png");
+        return Results.NotFound();
+    }
+
+    public static void PrintBanner()
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        Console.ForegroundColor = ConsoleColor.Cyan;
+        Console.WriteLine(@"
+╔════════════════════════════════════════╗
+║         TAK Updater v2.0               ║
+║          interfaccia web locale        ║
+╚════════════════════════════════════════╝");
+        Console.ResetColor();
+    }
+
+    // ── Pagina di login ──────────────────────────────────────────────────────────
+    public static string LoginHtml() => """
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TAK Updater — Accesso</title>
+<base href="/takupdater/">
+<link rel="icon" type="image/png" href="logo.png">
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         font-family: system-ui, sans-serif; background:#0f1419; color:#e6e6e6; }
+  .box { width:min(92vw,360px); background:#161c24; border:1px solid #2a3441; border-radius:12px; padding:1.4rem; }
+  h1 { font-size:1.1rem; margin:0 0 1rem; color:#4da3ff; }
+  input { width:100%; padding:.6rem .7rem; border-radius:8px; border:1px solid #2a3441;
+          background:#0f1419; color:#e6e6e6; font-size:1rem; }
+  button { width:100%; margin-top:.8rem; background:#1f6feb; color:#fff; border:0; padding:.6rem;
+           border-radius:8px; font-size:1rem; cursor:pointer; }
+  #m { min-height:1.2em; margin-top:.6rem; font-size:.9rem; color:#ff6b6b; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <h1>TAK Updater — Accesso</h1>
+    <label>Password d'accesso</label>
+    <input id="pw" type="password" autofocus>
+    <button id="go">Entra</button>
+    <div id="m"></div>
+  </div>
+<script>
+async function login(){
+  const r = await fetch('api/auth',{method:'POST',headers:{'Content-Type':'application/json'},
+                  body:JSON.stringify({password:document.getElementById('pw').value})});
+  const j = await r.json();
+  if(j.ok) location.href='/takupdater/';
+  else document.getElementById('m').textContent='Password errata.';
+}
+document.getElementById('go').onclick=login;
+document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter') login(); });
+</script>
+</body>
+</html>
+""";
+
+    // ── Pagina "hub" alla radice (menu dei servizi) ─────────────────────────────────
+    // Indipendente dall'app TAK Updater (che vive sotto /takupdater). Qui in futuro
+    // aggiungi altri servizi: basta un'altra <a class="card" href="/altro/">.
+    public static string HubHtml() => """
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Servizi</title>
+<link rel="icon" type="image/png" href="/takupdater/logo.png">
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center;
+         font-family: system-ui, sans-serif; background:#0f1419; color:#e6e6e6; }
+  h1 { color:#4da3ff; font-size:1.4rem; margin:.2rem; }
+  .sub { color:#9aa6b2; margin-bottom:1.6rem; font-size:.9rem; }
+  .grid { display:flex; flex-wrap:wrap; gap:1rem; justify-content:center; max-width:760px; }
+  a.card { display:block; min-width:230px; background:#161c24; border:1px solid #2a3441; border-radius:12px;
+           padding:1.2rem 1.4rem; text-decoration:none; color:#e6e6e6; transition:border-color .15s, background .15s; }
+  a.card:hover { border-color:#1f6feb; background:#1b222c; }
+  a.card h2 { margin:.1rem 0 .35rem; font-size:1.05rem; color:#cfe2ff; }
+  a.card p { margin:0; font-size:.82rem; color:#9aa6b2; }
+</style>
+</head>
+<body>
+  <h1>Servizi</h1>
+  <div class="sub">Seleziona un servizio</div>
+  <div class="grid">
+    <a class="card" href="/takupdater/">
+      <h2>⬇ TAK Updater</h2>
+      <p>Download e onboarding TAK Server / ATAK-CIV / WinTAK / TAKX</p>
+    </a>
+  </div>
+</body>
+</html>
+""";
+
+    // ── Pagina web (SPA) ───────────────────────────────────────────────────────────
+    public static string IndexHtml() => """
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TAK Updater</title>
+<base href="/takupdater/">
+<link rel="icon" type="image/png" href="logo.png">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:#0f1419; color:#e6e6e6;
+         display:flex; flex-direction:column; align-items:center; padding:1.5rem 1rem 3rem; }
+  h1 { font-size:1.3rem; margin:.2rem 0; color:#4da3ff; }
+  .sub { color:#9aa6b2; margin:.1rem 0 1.2rem; font-size:.9rem; }
+  .cols { width:min(96vw,1100px); display:grid; grid-template-columns:1fr 1fr; gap:1rem; align-items:start; }
+  .col { display:flex; flex-direction:column; min-width:0; }
+  @media (max-width:820px){ .cols { grid-template-columns:1fr; } }
+  .card { width:100%; background:#161c24; border:1px solid #2a3441; border-radius:12px;
+          padding:1rem 1.2rem; margin:0 0 1rem; }
+  .card h2 { font-size:1rem; margin:.1rem 0 .8rem; color:#cfe2ff; }
+  .mdbody { font-size:.9rem; line-height:1.5; color:#c7d2de; }
+  .mdbody h1 { font-size:1.15rem; color:#cfe2ff; margin:.6rem 0 .4rem; }
+  .mdbody h2 { font-size:1.02rem; color:#cfe2ff; margin:.6rem 0 .4rem; }
+  .mdbody h3 { font-size:.95rem; color:#cfe2ff; margin:.5rem 0 .3rem; }
+  .mdbody p { margin:.4rem 0; }
+  .mdbody ul, .mdbody ol { margin:.3rem 0 .3rem 1.2rem; padding:0; }
+  .mdbody li { margin:.15rem 0; }
+  .mdbody a { color:#4da3ff; }
+  .mdbody code { background:#0b0e12; padding:.05rem .3rem; border-radius:5px; font-size:.85em; }
+  .mdbody hr { border:none; border-top:1px solid #2a3441; margin:.6rem 0; }
+  #instOut { background:#0b0e12; border:1px solid #2a3441; border-radius:8px; padding:.6rem; margin-top:.5rem;
+             max-height:340px; overflow:auto; font-family:ui-monospace,Consolas,monospace; font-size:.78rem;
+             white-space:pre-wrap; word-break:break-word; color:#cfe2ff; }
+  label { display:block; font-size:.82rem; color:#9aa6b2; margin:.5rem 0 .2rem; }
+  input[type=text], input[type=password] { width:100%; padding:.55rem .7rem; border-radius:8px;
+          border:1px solid #2a3441; background:#0f1419; color:#e6e6e6; font-size:.95rem; }
+  button { background:#1f6feb; color:#fff; border:0; padding:.55rem 1.1rem; border-radius:8px;
+           font-size:.95rem; cursor:pointer; margin:.5rem .4rem .1rem 0; }
+  button.secondary { background:#2a3441; }
+  button:disabled { opacity:.5; cursor:default; }
+  .ok { color:#5ed17a; } .err { color:#ff6b6b; } .muted { color:#9aa6b2; }
+  #msg { min-height:1.3em; margin:.4rem 0; font-size:.9rem; }
+  .pill { font-size:.8rem; padding:.15rem .5rem; border-radius:999px; background:#2a3441; }
+  #wrap { position:relative; width:min(80vw,360px); aspect-ratio:1/1; margin:.6rem 0;
+          border-radius:12px; overflow:hidden; background:#000; }
+  video { width:100%; height:100%; object-fit:cover; }
+  #frame { position:absolute; inset:12%; border:3px solid #4da3ff; border-radius:12px; pointer-events:none; }
+  .pkg { display:block; width:100%; text-align:left; background:#0f1419; border:1px solid #2a3441;
+         margin:.3rem 0; }
+  .pkg:hover { border-color:#4da3ff; }
+  .pkgrow { display:flex; align-items:center; gap:.15rem; }
+  .pkgrow .pkg { flex:1; min-width:0; }
+  .pkg.rec { border-color:#5ed17a; background:#13251a; font-weight:600; }
+  .pkg.new { border-color:#e3a008; }
+  .pkg .tag { float:right; font-size:.72rem; color:#5ed17a; font-weight:600; margin-left:.5rem; }
+  .pkg .tag.new { color:#e3a008; }
+  .pkg .tag.dl { color:#4da3ff; }
+  .pkg.dl { border-color:#4da3ff; }
+  .barOuter { width:100%; height:14px; background:#0f1419; border-radius:8px; overflow:hidden; border:1px solid #2a3441; }
+  .barInner { height:100%; width:0; background:#1f6feb; transition:width .15s; }
+  .barInner.indet { width:100% !important; transition:none;
+    background:linear-gradient(90deg,rgba(31,111,235,.15),#1f6feb,rgba(31,111,235,.15));
+    background-size:200% 100%; animation:indet 1.1s linear infinite; }
+  @keyframes indet { from{background-position:200% 0} to{background-position:-200% 0} }
+  .hidden { display:none; }
+  .brand { display:flex; align-items:center; gap:.8rem; margin:.2rem 0 .4rem; }
+  .brand img { height:60px; width:auto; filter:drop-shadow(0 2px 6px rgba(0,0,0,.5)); }
+  .brand h1 { margin:0; }
+  #nav { display:flex; gap:.3rem; margin:.6rem 0 1.2rem; flex-wrap:wrap; justify-content:center;
+         background:#11161d; padding:.35rem; border:1px solid #2a3441; border-radius:12px; }
+  .navbtn { background:transparent; color:#9aa6b2; border-radius:8px; padding:.5rem 1rem; font-weight:600;
+            transition:background .15s,color .15s; margin:0; }
+  .navbtn:hover { background:#1b222c; color:#e6e6e6; }
+  .navbtn.active { background:#1f6feb; color:#fff; }
+  .subnav { display:flex; gap:.3rem; flex-wrap:wrap; background:#11161d; padding:.35rem;
+            border:1px solid #2a3441; border-radius:12px; margin:0 0 1rem; }
+  .lockbtn { margin-left:auto; background:#3a2330; color:#ffb4b4; }
+  .lockbtn:hover { background:#4a2a3c; color:#fff; }
+  .linklike { background:none; border:none; color:#4da3ff; text-decoration:underline;
+              cursor:pointer; padding:.3rem 0; font-size:.85rem; margin-top:.4rem; }
+  .prodhdr { font-size:.95rem; color:#cfe2ff; margin:.8rem 0 .3rem; border-bottom:1px solid #2a3441; padding-bottom:.2rem; }
+  .flist { border:1px solid #2a3441; border-radius:8px; overflow:hidden; }
+  .flist > div { padding:.3rem .6rem; border-bottom:1px solid #1c2530; font-size:.85rem; }
+  .flist > div:last-child { border-bottom:0; }
+  .flist > div:nth-child(even) { background:#12171e; }
+  .frow { display:grid; grid-template-columns:1fr 84px 30px 30px; align-items:center; gap:.4rem; }
+  .frow .fname { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#cfe2ff; text-decoration:none; }
+  .frow .fname:hover { text-decoration:underline; }
+  .frow .sz { text-align:right; color:#9aa6b2; font-size:.78rem; }
+  .frow .iconbtn { margin:0; text-align:center; }
+  .prodsearch { width:100%; max-width:340px; margin:.4rem 0 .2rem; }
+  .iconbtn { background:transparent; border:0; color:#ff6b6b; cursor:pointer; font-size:1rem; padding:0 .35rem; margin:0 .25rem 0 0; }
+  .iconbtn:hover { color:#ff3b3b; }
+  .iconbtn.dl { color:#4da3ff; } .iconbtn.dl:hover { color:#8cc4ff; }
+  button.stop { background:#7a2532; }
+</style>
+</head>
+<body>
+  <div class="brand">
+    <img src="logo.png" alt="TAK" onerror="this.style.display='none'">
+    <div><h1>TAK Updater</h1><div class="sub">Downloader TAK Server / ATAK-CIV / WinTAK / TAKX</div></div>
+  </div>
+  <div id="nav">
+    <button class="navbtn active" data-page="Login">Accesso</button>
+    <button class="navbtn" data-page="Tak">TAK Server</button>
+    <button class="navbtn" data-page="Atak">ATAK-CIV</button>
+    <button class="navbtn" data-page="Wintak">WinTAK</button>
+    <button class="navbtn" data-page="Takx">TAKX</button>
+    <button class="navbtn" data-page="TakLogin">Login TAK</button>
+    <button class="navbtn" data-page="Onboard">ATAK Onboarding</button>
+    <button class="navbtn" data-page="Prod">Prodotti &amp; Plugin</button>
+    <button class="navbtn lockbtn" id="lockBtn" style="display:none;"></button>
+  </div>
+  <div id="msg"></div>
+
+  <div id="pageLogin">
+  <div class="cols">
+    <div class="col">
+
+  <!-- Credenziali -->
+  <div class="card" id="credCard">
+    <h2>Credenziali TAK <span class="pill" id="credStatus">—</span></h2>
+    <label>Username (email)</label>
+    <input id="username" type="text" autocomplete="username">
+    <label>Password <span class="muted" id="passHint"></span></label>
+    <input id="password" type="password" autocomplete="current-password">
+    <button id="saveCreds">Salva credenziali</button>
+  </div>
+
+  <!-- TOTP -->
+  <div class="card" id="totpCard">
+    <h2>Autenticazione a due fattori (TOTP)</h2>
+    <div>Seed: <span class="pill" id="seedStatus">—</span></div>
+    <button id="scanBtn" class="secondary">Configura con QR (webcam)</button>
+    <button id="revealBtn" class="secondary">Mostra seed e codice</button>
+    <div id="revealPanel" class="hidden" style="margin-top:.5rem;">
+      <div>Seed: <code id="revSeed">—</code></div>
+      <div style="margin-top:.2rem;">Codice attuale: <b id="revCode" style="font-size:1.15rem; letter-spacing:.1em;">—</b> <span class="muted" id="revRem"></span></div>
+      <div class="muted" style="font-size:.8rem; margin-top:.2rem;">Confronta «Codice attuale» con quello in Google Authenticator: se coincidono, il seed è corretto.</div>
+    </div>
+    <div id="scanPanel" class="hidden">
+      <div id="wrap"><video id="video" playsinline></video><div id="frame"></div></div>
+      <div id="scanStatus" class="muted">Avvio fotocamera…</div>
+      <label style="display:inline-block; cursor:pointer; background:#2a3441; padding:.5rem .9rem; border-radius:8px; margin:.3rem .4rem 0 0;">
+        Carica un'immagine del QR<input id="file" type="file" accept="image/*" hidden>
+      </label>
+      <button id="manualBtn" class="secondary">Inserisci seed a mano</button>
+      <button id="closeScan" class="secondary">Chiudi</button>
+    </div>
+    <div id="manualPanel" class="hidden">
+      <label>Seed TOTP (base32)</label>
+      <input id="manualSeed" type="text" placeholder="es. JBSWY3DPEHPK3PXP">
+      <button id="manualSave">Salva seed</button>
+    </div>
+  </div>
+
+    </div><div class="col">
+
+  <!-- Accesso (login + OTP) -->
+  <div class="card" id="loginCard">
+    <h2>Accesso TAK</h2>
+    <button id="loginBtn">Accedi</button>
+    <div id="otpRow" class="hidden">
+      <label>Codice OTP (6 cifre)</label>
+      <input id="otp" type="text" inputmode="numeric" maxlength="6" style="max-width:140px">
+      <button id="otpBtn">Invia OTP</button>
+      <div class="muted" style="font-size:.82rem; margin-top:.3rem;">Configura il seed qui accanto per evitare di digitarlo ogni volta.</div>
+    </div>
+    <div class="muted" id="loginState" style="margin-top:.5rem; font-size:.85rem;"></div>
+  </div>
+
+  <!-- Protezione sito (area riservata) -->
+  <div class="card" id="protectCard">
+    <h2>🔒 Protezione sito <span class="pill" id="protectStatus">—</span></h2>
+    <div class="muted" style="font-size:.85rem;">
+      Protegge l'area riservata (<b>Accesso</b>, <b>TAK Server</b>, <b>ATAK-CIV</b>, <b>WinTAK</b>, <b>TAKX</b>).
+      Le pagine <b>ATAK Onboarding</b> e <b>Prodotti &amp; Plugin</b> restano libere per tutti.
+      Lo sblocco avviene con il pulsante <b>🔒</b> in alto a destra.
+    </div>
+    <label>Password di protezione <span class="muted" id="protectPwHint"></span></label>
+    <input id="protectPw" type="password" placeholder="minimo 4 caratteri">
+    <label>Email di recupero (facoltativa)</label>
+    <input id="protectEmail" type="text" placeholder="per ricevere il codice di reset (se SMTP configurato)">
+    <div style="margin-top:.3rem;">
+      <button id="protectEnable">Proteggi sito</button>
+      <button id="protectDisable" class="secondary hidden">Rimuovi protezione</button>
+    </div>
+    <div class="muted" style="font-size:.78rem; margin-top:.5rem;">
+      Password dimenticata: pulsante <b>🔒</b> → «Password dimenticata?». In ultima istanza,
+      elimina sul server il file <code id="protectFileHint">protect.json</code> e ricarica.
+    </div>
+  </div>
+
+  <!-- Password d'accesso (rete) -->
+  <div class="card" id="accessCard">
+    <h2>Password d'accesso (rete)</h2>
+    <div>Stato: <span class="pill" id="accStatus">—</span></div>
+    <label>Imposta/cambia la password con cui si accede dall'app</label>
+    <input id="accPw" type="password" placeholder="minimo 4 caratteri" style="max-width:260px">
+    <button id="accSave" class="secondary">Salva password</button>
+    <div class="muted" style="font-size:.8rem; margin-top:.4rem;">
+      Con una password impostata puoi condividere l'URL pulito (senza token): chi apre vede una pagina di login.
+      Per uscire, cancella i cookie del sito nel browser.
+    </div>
+  </div>
+
+  <!-- Cartella download -->
+  <div class="card" id="dlDirCard">
+    <h2>Cartella download</h2>
+    <div>Attuale: <code id="dlDirPath">—</code></div>
+    <button id="dlDirBrowse" class="secondary" style="margin-top:.5rem;">📁 Scegli cartella…</button>
+    <div class="muted" style="font-size:.8rem; margin-top:.4rem;">
+      Pacchetti TAK, ATAK, WinTAK e TAKX vengono salvati qui (in <code>ATAK/</code>, <code>WINTAK/</code> e <code>TAKX/</code>) e i prodotti vengono letti da questa cartella.
+    </div>
+  </div>
+
+  <!-- Cartella ATAK Onboarding -->
+  <div class="card" id="onbDirCard">
+    <h2>Cartella ATAK Onboarding</h2>
+    <div>Attuale: <code id="onbDirPath">—</code></div>
+    <button id="onbDirBrowse" class="secondary" style="margin-top:.5rem;">📁 Scegli cartella…</button>
+    <div class="muted" style="font-size:.8rem; margin-top:.4rem;">
+      Ogni <b>sottocartella</b> diventa una sezione nella scheda <b>ATAK Onboarding</b>
+      (es. <code>iOS</code>, <code>Android</code>, <code>WinTAK</code>). Dentro ognuna metti un
+      file <code>.md</code> (struttura della pagina) e i file da scaricare.
+    </div>
+  </div>
+
+    </div>
+  </div>
+  </div><!-- /pageLogin -->
+
+  <!-- PAGINA TAK SERVER -->
+  <div id="pageTak" style="display:none;">
+  <div class="cols">
+    <div class="col">
+
+  <!-- Versione installata -->
+  <div class="card" id="verCard">
+    <h2>Versione TAK installata</h2>
+    <div>Rilevata: <span class="pill" id="instVer">—</span> <span class="muted" id="verSrc"></span></div>
+    <button id="verRefresh" class="secondary">Rileva di nuovo</button>
+    <div class="muted" style="font-size:.78rem; margin-top:.4rem;">
+      Rilevata automaticamente da <code>/opt/tak/version.txt</code> o, in mancanza, dai log
+      (<code>/opt/tak/logs/</code>, riga "TAK Server version"). I pacchetti più recenti dell'installato sono marcati <b style="color:#e3a008;">NEW</b>.
+    </div>
+  </div>
+
+  <!-- Pacchetti -->
+  <div class="card" id="pkgCard">
+    <h2>Pacchetti TAK Server</h2>
+    <button id="loadPkgBtn">Mostra / aggiorna pacchetti</button>
+    <div id="updateStatus" style="margin:.5rem 0; font-size:1.05rem;"></div>
+    <details id="pkgWrap" style="margin-top:.3rem;">
+      <summary class="muted" style="cursor:pointer;">Pacchetti disponibili</summary>
+      <div id="packages"></div>
+    </details>
+    <details id="otherWrap" class="hidden" style="margin-top:.4rem;">
+      <summary class="muted" style="cursor:pointer;">Altri pacchetti (non installabili su questo sistema)</summary>
+      <div id="otherPackages"></div>
+    </details>
+  </div>
+
+    </div><div class="col">
+
+  <!-- Download -->
+  <div class="card hidden" id="dlCard">
+    <h2>Download</h2>
+    <div id="dlName" class="muted"></div>
+    <div class="barOuter" style="margin:.5rem 0;"><div class="barInner" id="bar"></div></div>
+    <div id="dlInfo" class="muted"></div>
+    <button id="dlStop" class="stop hidden">■ Stop</button>
+    <button id="installBtn" class="hidden">Installa sul sistema</button>
+    <button id="dlDelete" class="secondary hidden">🗑 Elimina pacchetto</button>
+  </div>
+
+  <!-- Installazione -->
+  <div class="card hidden" id="installCard">
+    <h2>Installazione</h2>
+    <div id="instCmd" class="muted"></div>
+    <pre id="instOut"></pre>
+    <div id="instDone" class="muted" style="margin-top:.4rem;"></div>
+    <div id="postInstall" class="hidden" style="margin-top:.5rem;">
+      <button id="restartBtn">Riavvia TAK Server e verifica</button>
+      <button id="recheckBtn" class="secondary">Rileva versione</button>
+      <button id="delPkgBtn" class="secondary">Elimina pacchetto</button>
+      <div class="muted" style="font-size:.8rem; margin-top:.3rem;">
+        "Riavvia e verifica" fa ripartire il servizio e rilegge la versione (il NEW sparisce se aggiornato). Poi elimina il pacchetto.
+      </div>
+    </div>
+  </div>
+
+    </div>
+  </div>
+  </div><!-- /pageTak -->
+
+  <!-- PAGINA ATAK-CIV -->
+  <div id="pageAtak" style="display:none;">
+    <div class="card">
+      <h2>ATAK-CIV — plugin &amp; prodotti</h2>
+      <div class="muted" style="font-size:.85rem;">
+        Scarica lo zip del loadout (core + flavor + plugin compatibili) da tak.gov ed estrae
+        <code>Plugins</code> e <code>Products</code> in <code>~/Scaricati/ATAK</code>.
+      </div>
+      <button id="atakLoad" style="margin-top:.6rem;">Cerca versioni ATAK-CIV</button>
+      <div id="atakVersions" style="margin-top:.6rem;"></div>
+      <div id="atakExistingWrap" class="hidden" style="margin-top:.8rem;">
+        <div class="muted">File già presenti in <code>~/Scaricati/ATAK</code>:</div>
+        <div id="atakExisting" class="flist" style="max-height:260px; overflow:auto;"></div>
+      </div>
+    </div>
+    <div class="card hidden" id="atakDlCard">
+      <h2>Download &amp; estrazione</h2>
+      <div id="atakCmd" class="muted"></div>
+      <div id="atakPhase" class="muted" style="margin-top:.3rem;"></div>
+      <div class="barOuter" style="margin:.4rem 0;"><div class="barInner" id="atakBar"></div></div>
+      <button id="atakStop" class="stop hidden">■ Stop</button>
+      <div id="atakFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
+      <div id="atakDone" class="muted" style="margin-top:.4rem;"></div>
+    </div>
+  </div>
+
+  <!-- PAGINA WinTAK -->
+  <div id="pageWintak" style="display:none;">
+    <div class="card">
+      <h2>WinTAK-CIV — plugin &amp; prodotti</h2>
+      <div class="muted" style="font-size:.85rem;">
+        Scarica lo zip del loadout da tak.gov ed estrae <code>Plugins</code> e <code>Products</code> in <code>~/Scaricati/WINTAK</code>.
+      </div>
+      <button id="wintakLoad" style="margin-top:.6rem;">Cerca versioni WinTAK</button>
+      <div id="wintakVersions" style="margin-top:.6rem;"></div>
+      <div id="wintakExistingWrap" class="hidden" style="margin-top:.8rem;">
+        <div class="muted">File già presenti in <code>~/Scaricati/WINTAK</code>:</div>
+        <div id="wintakExisting" class="flist" style="max-height:260px; overflow:auto;"></div>
+      </div>
+    </div>
+    <div class="card hidden" id="wintakDlCard">
+      <h2>Download &amp; estrazione</h2>
+      <div id="wintakCmd" class="muted"></div>
+      <div id="wintakPhase" class="muted" style="margin-top:.3rem;"></div>
+      <div class="barOuter" style="margin:.4rem 0;"><div class="barInner" id="wintakBar"></div></div>
+      <button id="wintakStop" class="stop hidden">■ Stop</button>
+      <div id="wintakFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
+      <div id="wintakDone" class="muted" style="margin-top:.4rem;"></div>
+    </div>
+  </div>
+
+  <!-- PAGINA TAKX -->
+  <div id="pageTakx" style="display:none;">
+    <div class="card">
+      <h2>TAKX-CIV — installer</h2>
+      <div class="muted" style="font-size:.85rem;">
+        Scarica da tak.gov gli installer TAKX (Windows <code>.exe</code>, Linux <code>.sh</code>) e le risorse
+        sviluppatore della versione scelta in <code>~/Scaricati/TAKX</code> (<code>Products/</code> e <code>SDK/</code>).
+        Ogni file viene verificato con lo SHA256 pubblicato sul sito.
+      </div>
+      <button id="takxLoad" style="margin-top:.6rem;">Cerca versioni TAKX</button>
+      <div id="takxVersions" style="margin-top:.6rem;"></div>
+      <div id="takxAssets" style="margin-top:.6rem;"></div>
+      <div id="takxExistingWrap" class="hidden" style="margin-top:.8rem;">
+        <div class="muted">File già presenti in <code>~/Scaricati/TAKX</code>:</div>
+        <div id="takxExisting" class="flist" style="max-height:260px; overflow:auto;"></div>
+      </div>
+    </div>
+    <div class="card hidden" id="takxDlCard">
+      <h2>Download</h2>
+      <div id="takxCmd" class="muted"></div>
+      <div id="takxPhase" class="muted" style="margin-top:.3rem;"></div>
+      <div class="barOuter" style="margin:.4rem 0;"><div class="barInner" id="takxBar"></div></div>
+      <button id="takxStop" class="stop hidden">■ Stop</button>
+      <div id="takxFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
+      <div id="takxDone" class="muted" style="margin-top:.4rem;"></div>
+    </div>
+  </div>
+
+  <!-- PAGINA LOGIN TAK -->
+  <div id="pageTakLogin" style="display:none;">
+    <!-- Connessione al TAK Server -->
+    <div class="card" id="takCfgCard">
+      <h2>Connessione TAK Server <span class="pill" id="takCfgStatus">—</span></h2>
+      <div class="muted" style="font-size:.85rem;">
+        API admin del TAK Server (porta 8443). Serve un utente con <code>ROLE_ADMIN</code>
+        presente in <code>UserAuthenticationFile.xml</code>. Le credenziali sono salvate cifrate.
+      </div>
+      <label>URL API</label>
+      <input id="takUrl" type="text" placeholder="https://localhost:8443">
+      <label>Username admin</label>
+      <input id="takUser" type="text" autocomplete="off">
+      <label>Password admin <span class="muted" id="takPassHint"></span></label>
+      <input id="takPass" type="password" autocomplete="new-password">
+      <div style="margin-top:.3rem;">
+        <button id="takSaveCfg">Salva</button>
+        <button id="takVerify" class="secondary">Verifica connessione</button>
+      </div>
+      <div id="takVerState" class="muted" style="font-size:.85rem; margin-top:.4rem;"></div>
+    </div>
+
+    <!-- Esito creazione/reset (credenziali da consegnare) -->
+    <div id="takActionResult"></div>
+
+    <!-- Crea login -->
+    <div class="card" id="takCreateCard">
+      <h2>Crea login</h2>
+      <label>Username</label>
+      <input id="newUser" type="text" autocomplete="off" placeholder="es. mario.rossi">
+      <label>Gruppi</label>
+      <select id="newGroups" multiple size="3" style="width:100%; max-width:340px; background:#0f1419; color:#e6e6e6; border:1px solid #2a3441; border-radius:8px; padding:.4rem;"></select>
+      <label style="margin-top:.5rem;"><input type="checkbox" id="autoPw" checked style="width:auto; margin-right:.4rem;">Genera password automaticamente (conforme)</label>
+      <div id="manualPwWrap" class="hidden">
+        <label>Password <button id="genPw" class="linklike" style="margin:0 0 0 .3rem;">genera</button></label>
+        <input id="newPw" type="text" placeholder="≥15 char · maiusc/minusc/numero/speciale · no apici/spazi">
+      </div>
+      <button id="createUser" style="margin-top:.5rem;">Crea login</button>
+    </div>
+
+    <!-- Login esistenti -->
+    <div class="card" id="takUsersCard">
+      <h2>Login esistenti</h2>
+      <button id="takUsersRefresh" class="secondary">Aggiorna elenco</button>
+      <div id="takUsers" class="muted" style="margin-top:.5rem;">—</div>
+    </div>
+  </div>
+
+  <!-- PAGINA ATAK ONBOARDING -->
+  <div id="pageOnboard" style="display:none;">
+    <!-- Mostrata SOLO se la struttura di cartelle attesa non viene trovata. -->
+    <div class="card hidden" id="onbIntro">
+      <h2>ATAK Onboarding</h2>
+      <div class="muted" style="font-size:.85rem;">
+        Nessuna sottocartella trovata in <code id="onbBasePath">—</code>.<br>
+        Imposta la cartella base dalla scheda <b>Accesso</b> → «Cartella ATAK Onboarding»,
+        con una sottocartella per piattaforma (es. <code>iOS</code>, <code>Android</code>, <code>WinTAK</code>),
+        ciascuna con un file <code>.md</code> e i file da scaricare.
+      </div>
+      <button id="onbRefresh" class="secondary" style="margin-top:.6rem;">Aggiorna</button>
+    </div>
+    <div id="onboardSections"></div>
+  </div>
+
+  <!-- PAGINA PRODOTTI & PLUGIN -->
+  <div id="pageProd" style="display:none;">
+    <div class="card">
+      <h2>Prodotti &amp; Plugin scaricati</h2>
+      <input id="prodSearch" class="prodsearch" type="text" placeholder="🔎 Cerca file…">
+      <button id="prodRefresh" class="secondary">Aggiorna elenco</button>
+      <h3 class="prodhdr">ATAK · Products <span class="muted" id="cntAtakProducts"></span></h3>     <div id="prodAtakProducts" class="muted">—</div>
+      <h3 class="prodhdr">ATAK · Plugins <span class="muted" id="cntAtakPlugins"></span></h3>      <div id="prodAtakPlugins" class="muted">—</div>
+      <h3 class="prodhdr">WinTAK · Products <span class="muted" id="cntWintakProducts"></span></h3>   <div id="prodWintakProducts" class="muted">—</div>
+      <h3 class="prodhdr">WinTAK · Plugins <span class="muted" id="cntWintakPlugins"></span></h3>    <div id="prodWintakPlugins" class="muted">—</div>
+      <h3 class="prodhdr">TAKX · Installer <span class="muted" id="cntTakxProducts"></span></h3>   <div id="prodTakxProducts" class="muted">—</div>
+      <h3 class="prodhdr">TAKX · SDK <span class="muted" id="cntTakxSdk"></span></h3>              <div id="prodTakxSdk" class="muted">—</div>
+    </div>
+  </div>
+
+  <!-- Modal scelta cartella download -->
+  <div id="dirModal" style="position:fixed; inset:0; background:rgba(0,0,0,.6);
+       display:none; align-items:center; justify-content:center; z-index:50;">
+    <div class="card" style="width:min(94vw,520px); margin:0;">
+      <h2 id="dirModalTitle">📁 Scegli cartella download</h2>
+      <input id="dirPath" type="text" style="width:100%;">
+      <div id="dirList" class="flist" style="max-height:300px; overflow:auto; margin-top:.5rem;"></div>
+      <div style="text-align:right; margin-top:.6rem;">
+        <button id="dirCancel" class="secondary">Annulla</button>
+        <button id="dirUse">Usa questa cartella</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal password sudo (richiesto al momento dell'installazione) -->
+  <div id="sudoModal" style="position:fixed; inset:0; background:rgba(0,0,0,.6);
+       display:none; align-items:center; justify-content:center; z-index:50;">
+    <div class="card" style="width:min(92vw,360px); margin:0;">
+      <h2>🔒 Autenticazione richiesta</h2>
+      <div class="muted" style="font-size:.85rem;">È necessaria la password <b>sudo</b> per installare il pacchetto sul sistema.</div>
+      <label>Password</label>
+      <input id="sudoModalPw" type="password">
+      <div id="sudoErr" class="err" style="font-size:.85rem; min-height:1.1em; margin-top:.3rem;"></div>
+      <div style="text-align:right; margin-top:.4rem;">
+        <button id="sudoCancel" class="secondary">Annulla</button>
+        <button id="sudoOk">Autentica</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal sblocco / reset area riservata -->
+  <div id="unlockModal" style="position:fixed; inset:0; background:rgba(0,0,0,.6);
+       display:none; align-items:center; justify-content:center; z-index:50;">
+    <div class="card" style="width:min(92vw,400px); margin:0;">
+      <h2>🔒 Area riservata</h2>
+      <!-- Sblocco -->
+      <div id="unlockMain">
+        <div class="muted" style="font-size:.85rem;">Inserisci la password per accedere all'area riservata.</div>
+        <label>Password</label>
+        <input id="unlockPw" type="password" autocomplete="current-password">
+        <div id="unlockErr" class="err" style="font-size:.85rem; min-height:1.1em; margin-top:.3rem;"></div>
+        <div style="text-align:right; margin-top:.4rem;">
+          <button id="unlockCancel" class="secondary">Annulla</button>
+          <button id="unlockOk">Sblocca</button>
+        </div>
+        <button id="forgotBtn" class="linklike">Password dimenticata?</button>
+      </div>
+      <!-- Reset -->
+      <div id="resetMain" class="hidden">
+        <div class="muted" style="font-size:.85rem;">
+          Genera un codice di reset: verrà mostrato sul computer che esegue il server
+          (console e file <code>reset-code.txt</code>)<span id="resetEmailHint"></span>.
+        </div>
+        <button id="resetReqBtn" style="margin-top:.5rem;">Genera codice di reset</button>
+        <div id="resetReqState" class="muted" style="font-size:.82rem; margin:.3rem 0;"></div>
+        <label>Codice di reset</label>
+        <input id="resetCode" type="text" autocomplete="off">
+        <label>Nuova password</label>
+        <input id="resetNewPw" type="password" autocomplete="new-password">
+        <div id="resetErr" class="err" style="font-size:.85rem; min-height:1.1em; margin-top:.3rem;"></div>
+        <div style="text-align:right; margin-top:.4rem;">
+          <button id="resetBack" class="secondary">Indietro</button>
+          <button id="resetOk">Reimposta password</button>
+        </div>
+        <div class="muted" style="font-size:.76rem; margin-top:.5rem;">
+          In caso di necessità, sul server elimina il file <code id="protectFilePath">protect.json</code> e ricarica la pagina.
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const show = (id,on) => $(id).classList.toggle('hidden', !on);
+function msg(t,c){ const m=$('msg'); m.textContent=t||''; m.className=c||''; }
+function fmt(b){ if(b<1024)return b+' B'; if(b<1048576)return (b/1024).toFixed(1)+' KB'; return (b/1048576).toFixed(1)+' MB'; }
+function fmtEta(s){ if(s==null||s<0)return ''; s=Math.round(s); if(s<60)return s+'s'; if(s<3600)return Math.floor(s/60)+'m '+(s%60)+'s'; return Math.floor(s/3600)+'h '+Math.floor((s%3600)/60)+'m'; }
+
+let state = {};
+async function refresh(){
+  state = await (await fetch('api/state')).json();
+  $('username').value = state.username || '';
+  $('credStatus').textContent = state.hasConfig ? 'salvate ✓' : 'da inserire';
+  $('credStatus').className = 'pill ' + (state.hasConfig ? 'ok' : 'err');
+  $('passHint').textContent = state.hasConfig ? '(salvata — lascia vuoto per mantenerla)' : '';
+  $('seedStatus').textContent = state.hasSeed ? 'configurato ✓' : 'non configurato';
+  $('seedStatus').className = 'pill ' + (state.hasSeed ? 'ok' : 'err');
+  $('loginBtn').disabled = !state.hasConfig;
+  show('accessCard', state.authEnabled);
+  $('accStatus').textContent = state.hasAccessPassword ? 'impostata ✓' : 'non impostata (si usa il token del terminale)';
+  $('accStatus').className = 'pill ' + (state.hasAccessPassword ? 'ok' : 'err');
+  await loadProtect();            // stato protezione + visibilità tab riservati
+  loadInstalled();
+  loadDlDir();
+  loadOnbDir();
+  loadOnboard();                  // onboarding: rilettura cartelle a ogni refresh pagina
+  if(state.loggedIn && !(protect.isProtected && !protect.unlocked)) loadAll();
+}
+
+async function loadDlDir(){
+  const j = await (await fetch('api/dldir')).json();
+  $('dlDirPath').textContent = j.path || '—';
+}
+async function loadOnbDir(){
+  const j = await (await fetch('api/onboard/dir')).json();
+  $('onbDirPath').textContent = j.path || '—';
+}
+// Modal browser cartelle
+async function dirBrowse(path){
+  const j = await (await fetch('api/browse?path='+encodeURIComponent(path||''))).json();
+  $('dirPath').value = j.path;
+  const list=$('dirList'); list.innerHTML='';
+  const sep = j.path.indexOf('\\')>=0 ? '\\' : '/';
+  if(j.parent){ const up=document.createElement('div'); up.textContent='📁 ..  (cartella superiore)'; up.style.cursor='pointer';
+    up.onclick=()=>dirBrowse(j.parent); list.appendChild(up); }
+  (j.dirs||[]).forEach(d=>{ const row=document.createElement('div'); row.textContent='📁 '+d; row.style.cursor='pointer';
+    row.onclick=()=>dirBrowse(j.path.replace(/[\\/]+$/,'')+sep+d); list.appendChild(row); });
+  if(!(j.dirs||[]).length && !j.parent) list.innerHTML='<div class="muted">Nessuna sottocartella.</div>';
+}
+let dirTarget='dl';   // 'dl' = cartella download · 'onb' = cartella onboarding
+$('dlDirBrowse').onclick = ()=>{ dirTarget='dl'; $('dirModalTitle').textContent='📁 Scegli cartella download';
+  $('dirModal').style.display='flex'; dirBrowse($('dlDirPath').textContent); };
+$('onbDirBrowse').onclick = ()=>{ dirTarget='onb'; $('dirModalTitle').textContent='📁 Scegli cartella ATAK Onboarding';
+  $('dirModal').style.display='flex'; dirBrowse($('onbDirPath').textContent); };
+$('dirCancel').onclick   = ()=>{ $('dirModal').style.display='none'; };
+$('dirUse').onclick = async ()=>{
+  const path=$('dirPath').value.trim();
+  const url = dirTarget==='onb' ? 'api/onboard/dir' : 'api/dldir';
+  const j = await (await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({text:path})})).json();
+  if(!j.ok){ msg(j.error||'Errore cartella','err'); return; }
+  $('dirModal').style.display='none';
+  if(dirTarget==='onb'){ $('onbDirPath').textContent=j.path; msg(''); loadOnboard(); }
+  else { $('dlDirPath').textContent=j.path; msg('Cartella download: '+j.path,'ok'); if(state.loggedIn) loadPackages(); }
+};
+
+$('accSave').onclick = async () => {
+  const j = await (await fetch('api/access',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({password:$('accPw').value})})).json();
+  if(j.ok){ $('accPw').value=''; msg('Password d\'accesso impostata.','ok'); refresh(); }
+  else msg(j.error||'Errore','err');
+};
+
+async function loadInstalled(){
+  const j = await (await fetch('api/installed')).json();
+  $('instVer').textContent = j.version || 'non rilevata';
+  $('instVer').className = 'pill ' + (j.version ? 'ok' : 'err');
+  $('verSrc').textContent = j.source ? '(' + j.source + ')' : '';
+}
+$('verRefresh').onclick = async () => {
+  await loadInstalled();
+  msg('Versione riletta.','ok');
+  if(state.loggedIn) loadPackages();
+};
+
+$('saveCreds').onclick = async () => {
+  const username = $('username').value.trim(), password = $('password').value;
+  msg('Salvataggio…');
+  const j = await (await fetch('api/credentials',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({username,password})})).json();
+  if(j.ok){ $('password').value=''; msg('Credenziali salvate.','ok'); refresh(); }
+  else msg(j.error||'Errore','err');
+};
+
+// ---- Login (scheda Accesso) ----
+// Dopo l'accesso (o al caricamento pagina se già autenticati) carica TUTTO in
+// una volta: pacchetti TAK Server + versioni ATAK-CIV + versioni WinTAK, così
+// non serve premere i pulsanti di ricerca su ogni scheda.
+function loadAll(){
+  loadPackages();
+  loadoutVersions('atak','atak-civ')();
+  loadoutVersions('wintak','wintak-civ')();
+  takxVersions();
+}
+function loginOk(){ $('loginState').textContent='✓ Accesso eseguito.'; $('loginState').className='ok'; show('otpRow',false); showPage('Tak'); loadAll(); }
+$('loginBtn').onclick = async () => {
+  $('loginState').textContent='Accesso in corso…'; $('loginState').className='muted';
+  const j = await (await fetch('api/login',{method:'POST'})).json();
+  if(j.status==='ok'){ loginOk(); }
+  else if(j.status==='otp'){ show('otpRow',true); $('loginState').textContent=j.message||'Inserisci il codice OTP.'; $('loginState').className=j.message?'err':'muted'; }
+  else { $('loginState').textContent=j.message||'Login fallito'; $('loginState').className='err'; }
+};
+$('otpBtn').onclick = async () => {
+  const code = $('otp').value.trim();
+  $('loginState').textContent='Verifica OTP…'; $('loginState').className='muted';
+  const j = await (await fetch('api/otp',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({code})})).json();
+  if(j.status==='ok'){ loginOk(); }
+  else { $('loginState').textContent=j.message||'OTP non valido'; $('loginState').className='err'; }
+};
+$('loadPkgBtn').onclick = () => loadPackages();
+
+// ---- Pacchetti ----
+let pkgs = {};
+let upToDate = false;
+function pkgButton(p){
+  const row=document.createElement('div'); row.className='pkgrow';
+  const b=document.createElement('button');
+  b.className='pkg'+(p.recommended?' rec':'')+(p.isNew?' new':'')+(p.downloaded?' dl':'');
+  let tags='';
+  if(p.isNew) tags+='<span class="tag new">NEW</span>';
+  if(p.recommended) tags+='<span class="tag">consigliato</span>';
+  if(p.downloaded) tags+='<span class="tag dl">scaricato</span>';
+  const icon = p.downloaded?'✓ ':(p.isNew?'🆕 ':(p.recommended?'★ ':'⬇ '));
+  b.innerHTML=icon+p.filename+tags;
+  b.onclick=()=> p.downloaded ? ready(p.index) : download(p.index,p.filename);
+  row.appendChild(b);
+  if(p.downloaded){
+    const del=document.createElement('button'); del.className='iconbtn'; del.textContent='🗑'; del.title='Elimina '+p.filename;
+    del.onclick=(e)=>{ e.stopPropagation(); deletePkgFile(p.filename); };
+    row.appendChild(del);
+  }
+  return row;
+}
+async function deletePkgFile(name){
+  if(!confirm('Eliminare '+name+' ?')) return;
+  const j = await (await fetch('api/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({name})})).json();
+  if(j.ok){
+    msg(j.deleted ? 'Pacchetto eliminato.' : 'Pacchetto già assente.','ok');
+    if(lastFile===name){ lastFile=null; show('dlCard',false); show('installCard',false); }
+    loadPackages();
+  } else msg(j.error||'Errore eliminazione','err');
+}
+// Pacchetto della lista già presente in ~/Scaricati: salta il download.
+function ready(index){
+  const p=pkgs[index]; if(!p) return;
+  showReady(p.filename, p.downloadedSize, p.installable);
+}
+async function loadPackages(){
+  const j = await (await fetch('api/packages')).json();
+  if(j.error){ msg(j.error,'err'); return; }
+  pkgs={};
+  const main=$('packages'), other=$('otherPackages'); main.innerHTML=''; other.innerHTML='';
+  // Se la versione installata non è rilevata, salta il filtro di sistema e
+  // mostra TUTTI i pacchetti nella lista principale.
+  const showAll = !j.installed;
+  let updates=0, others=0;
+  (j.packages||[]).forEach(p=>{
+    pkgs[p.index]=p;
+    if(p.compatible || showAll){ main.appendChild(pkgButton(p)); if(p.isNew) updates++; }
+    else { other.appendChild(pkgButton(p)); others++; }
+  });
+  if(!main.children.length) main.innerHTML='<div class="muted">'+((j.packages||[]).length ? 'Nessun pacchetto compatibile con questo sistema.' : 'Nessun pacchetto disponibile dal portale.')+'</div>';
+  show('otherWrap', others>0);
+
+  const us=$('updateStatus');
+  if(!j.installed){
+    upToDate=false;
+    us.innerHTML='<span class="muted">Versione installata non rilevata: confronto non disponibile.</span>';
+    $('pkgWrap').open=true;
+  } else if(updates>0){
+    upToDate=false;
+    us.innerHTML='<b style="color:#e3a008;">⬆ Aggiornamento disponibile</b> — '+updates+' più recente/i della 5.7 installata ('+j.installed+')';
+    $('pkgWrap').open=true;
+  } else {
+    upToDate=true;
+    us.innerHTML='<b style="color:#5ed17a;">✓ Sistema aggiornato</b> — versione '+j.installed;
+    $('pkgWrap').open=false;
+  }
+}
+
+// ---- Download (SSE) ----
+let lastFile=null;
+let dlEs=null;
+function download(index,filename){
+  show('dlCard',true); show('installBtn',false); show('installCard',false); show('dlStop',true); show('dlDelete',false);
+  $('dlName').textContent=filename;
+  $('bar').style.width='0%'; $('dlInfo').textContent='Avvio…'; $('dlInfo').className='muted';
+  const es=new EventSource('api/download?index='+index); dlEs=es;
+  es.onmessage=(e)=>{
+    const d=JSON.parse(e.data);
+    if(d.error){ $('dlInfo').textContent='Errore: '+d.error; $('dlInfo').className='err'; show('dlStop',false); es.close(); return; }
+    if(d.finished){ $('bar').style.width='100%';
+      $('dlInfo').innerHTML='✓ Completato ('+fmt(d.size)+')<br><span class="muted">'+d.path+'</span>';
+      $('dlInfo').className='ok'; lastFile=filename; show('dlStop',false); show('dlDelete',true);
+      show('installBtn', !!(pkgs[index] && pkgs[index].installable));
+      es.close(); return; }
+    $('bar').style.width=(d.pct*100).toFixed(0)+'%';
+    const eta=fmtEta(d.eta);
+    $('dlInfo').textContent=fmt(d.done)+' / '+(d.total>0?fmt(d.total):'?')+'   ('+fmt(d.speed)+'/s)'+(eta?'   ETA '+eta:'');
+  };
+  es.onerror=()=>{ show('dlStop',false); es.close(); };
+}
+$('dlStop').onclick=()=>{
+  if(dlEs){ dlEs.close(); dlEs=null; }
+  $('dlInfo').textContent='⏹ Download interrotto (file parziale eliminato).'; $('dlInfo').className='err';
+  $('bar').style.width='0%'; show('dlStop',false); show('installBtn',false); show('dlDelete',false);
+};
+$('dlDelete').onclick=()=>{ if(lastFile) deletePkgFile(lastFile); };
+
+// Mostra un file già presente in ~/Scaricati come pronto all'installazione.
+function showReady(name, size, installable){
+  show('dlCard',true); show('installCard',false); show('postInstall',false);
+  $('dlName').textContent=name;
+  $('bar').style.width='100%';
+  $('dlInfo').innerHTML='✓ Già scaricato'+(size?' ('+fmt(size)+')':'')+' <span class="muted">in ~/Scaricati</span>';
+  $('dlInfo').className='ok';
+  lastFile=name;
+  show('installBtn', !!installable); show('dlStop',false); show('dlDelete',true);
+}
+async function loadLocal(){
+  try{
+    const j=await (await fetch('api/local')).json();
+    if(j.files && j.files.length){ const f=j.files[0]; showReady(f.name, f.size, f.installable); }
+  }catch(e){}
+}
+
+// ---- Installazione (SSE: output shell live) ----
+$('installBtn').onclick=async ()=>{
+  if(!lastFile) return;
+  if(!(await ensureSudo())) return;
+  install(lastFile);
+};
+// Esegue un comando in streaming nella textbox; onDone(ok) a fine.
+function streamCmd(url, label, onDone){
+  show('installCard',true); show('postInstall',false);
+  $('instOut').textContent=''; $('instDone').textContent=''; $('instDone').className='muted';
+  $('instCmd').textContent=label;
+  const es=new EventSource(url);
+  es.onmessage=(e)=>{
+    const d=JSON.parse(e.data);
+    if(d.error){ $('instDone').textContent='Errore: '+d.error; $('instDone').className='err'; es.close(); if(onDone)onDone(false); return; }
+    if(d.finished){
+      const okk=d.exit===0;
+      $('instDone').textContent = okk ? '✓ Completato (exit 0)' : '✗ Terminato con codice '+d.exit;
+      $('instDone').className = okk ? 'ok' : 'err';
+      es.close(); if(onDone)onDone(okk); return;
+    }
+    const pre=$('instOut'); pre.textContent += (d.line||'')+'\n'; pre.scrollTop=pre.scrollHeight;
+  };
+  es.onerror=()=>es.close();
+}
+function install(file){
+  streamCmd('api/install?file='+encodeURIComponent(file), 'Installazione di '+file+'…',
+            okk=>{ if(okk) show('postInstall',true); else sudoSet=false; });
+}
+// Richiede la password sudo con un popup, solo se non root e non già fornita.
+let sudoSet=false;
+function ensureSudo(){
+  return new Promise(resolve=>{
+    if(state.isRoot || sudoSet){ resolve(true); return; }
+    const m=$('sudoModal'); $('sudoModalPw').value=''; $('sudoErr').textContent='';
+    m.style.display='flex'; setTimeout(()=>$('sudoModalPw').focus(),50);
+    const done=(v)=>{ m.style.display='none'; $('sudoOk').onclick=null; $('sudoCancel').onclick=null; resolve(v); };
+    $('sudoOk').onclick=async ()=>{
+      await fetch('api/sudo',{method:'POST',headers:{'Content-Type':'application/json'},
+                  body:JSON.stringify({password:$('sudoModalPw').value})});
+      sudoSet=true; done(true);
+    };
+    $('sudoCancel').onclick=()=>done(false);
+    $('sudoModalPw').onkeydown=(e)=>{ if(e.key==='Enter')$('sudoOk').onclick(); if(e.key==='Escape')$('sudoCancel').onclick(); };
+  });
+}
+$('restartBtn').onclick = async () => {
+  if(!(await ensureSudo())) return;
+  streamCmd('api/restart', 'Riavvio TAK Server…', async okk=>{
+    if(!okk){ sudoSet=false; return; }
+    await loadInstalled(); if(state.loggedIn) await loadPackages();
+    // Se ora il sistema risulta aggiornato, pulisci il pacchetto installato.
+    if(upToDate && lastFile){
+      const j=await (await fetch('api/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+                      body:JSON.stringify({name:lastFile})})).json();
+      lastFile=null; show('dlCard',false); show('installCard',false);
+      if(state.loggedIn) await loadPackages();
+      msg(j.deleted ? 'TAK riavviato, sistema aggiornato e pacchetto rimosso da ~/Scaricati.' : 'TAK riavviato, versione aggiornata.','ok');
+    } else {
+      msg('TAK Server riavviato, versione riletta.','ok');
+    }
+  });
+};
+$('recheckBtn').onclick = async () => {
+  await loadInstalled();
+  if(state.loggedIn) await loadPackages();
+};
+$('delPkgBtn').onclick = async () => {
+  if(!lastFile) return;
+  const j = await (await fetch('api/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({name:lastFile})})).json();
+  if(j.ok){
+    msg(j.deleted ? 'Pacchetto eliminato.' : 'Pacchetto già assente.','ok');
+    show('dlCard',false); show('installCard',false); lastFile=null;
+    await loadInstalled(); if(state.loggedIn) await loadPackages();
+  } else msg(j.error||'Errore eliminazione','err');
+};
+
+// ---- Scansione QR ----
+const video=$('video'), canvas=document.createElement('canvas');
+const cctx=canvas.getContext('2d',{willReadFrequently:true});
+let scanning=false;
+const isOtp=s=>s&&(s.indexOf('otpauth-migration://')===0||s.indexOf('otpauth://totp/')===0);
+function sstatus(t,c){ $('scanStatus').textContent=t; $('scanStatus').className=c||'muted'; }
+
+async function postSeed(text){
+  sstatus('QR letto, verifica…');
+  const j=await (await fetch('api/seed',{method:'POST',headers:{'Content-Type':'application/json'},
+                  body:JSON.stringify({text})})).json();
+  if(j.ok){ stopScan(); show('scanPanel',false); show('manualPanel',false); msg('Seed TOTP configurato ✓','ok'); refresh(); }
+  else sstatus('✗ '+(j.error||'QR non valido')+' — riprova','err');
+}
+function scanCanvas(){
+  const w=canvas.width,h=canvas.height; if(!w||!h)return false;
+  const img=cctx.getImageData(0,0,w,h);
+  const code=jsQR(img.data,w,h,{inversionAttempts:'attemptBoth'});
+  if(code&&isOtp(code.data)){ scanning=false; postSeed(code.data); return true; }
+  return false;
+}
+function tick(){
+  if(!scanning)return;
+  if(video.readyState===video.HAVE_ENOUGH_DATA){
+    canvas.width=video.videoWidth; canvas.height=video.videoHeight;
+    cctx.drawImage(video,0,0,canvas.width,canvas.height);
+    if(scanCanvas())return;
+    if($('scanStatus').className==='muted') sstatus('In scansione… inquadra il QR.');
+  }
+  requestAnimationFrame(tick);
+}
+function stopScan(){ scanning=false; const s=video.srcObject; if(s)s.getTracks().forEach(t=>t.stop()); video.srcObject=null; }
+async function startScan(){
+  show('scanPanel',true); show('manualPanel',false);
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    video.srcObject=stream; await video.play(); scanning=true; requestAnimationFrame(tick);
+  }catch(e){ sstatus('Webcam non disponibile. Carica un’immagine del QR o inserisci il seed a mano.','err'); }
+}
+// ---- Mostra seed + codice corrente ----
+let revTimer=null;
+async function revealOnce(){
+  const j=await (await fetch('api/seed/reveal')).json();
+  if(!j.ok){ msg('Nessun seed configurato.','err'); return false; }
+  $('revSeed').textContent=j.seed;
+  $('revCode').textContent=j.code||'—';
+  $('revRem').textContent='(scade tra '+j.remaining+'s)';
+  return true;
+}
+$('revealBtn').onclick=async ()=>{
+  const panel=$('revealPanel');
+  if(!panel.classList.contains('hidden')){
+    panel.classList.add('hidden'); if(revTimer){clearInterval(revTimer); revTimer=null;}
+    $('revealBtn').textContent='Mostra seed e codice'; return;
+  }
+  if(await revealOnce()){
+    panel.classList.remove('hidden'); $('revealBtn').textContent='Nascondi seed';
+    revTimer=setInterval(revealOnce,1000);
+  }
+};
+
+$('scanBtn').onclick=startScan;
+$('closeScan').onclick=()=>{ stopScan(); show('scanPanel',false); };
+$('manualBtn').onclick=()=>{ stopScan(); show('scanPanel',false); show('manualPanel',true); };
+$('manualSave').onclick=()=>{
+  const v=$('manualSeed').value.trim().replace(/\s+/g,'');
+  if(!v){ msg('Inserisci un seed.','err'); return; }
+  postSeedManual(v);
+};
+async function postSeedManual(b32){
+  const text='otpauth://totp/tak.gov:account?secret='+b32+'&issuer=TAK';
+  const j=await (await fetch('api/seed',{method:'POST',headers:{'Content-Type':'application/json'},
+                  body:JSON.stringify({text})})).json();
+  if(j.ok){ show('manualPanel',false); msg('Seed TOTP configurato ✓','ok'); refresh(); }
+  else msg(j.error||'Seed non valido','err');
+}
+$('file').onchange=(ev)=>{
+  const f=ev.target.files[0]; if(!f)return;
+  const img=new Image();
+  img.onload=()=>{ canvas.width=img.naturalWidth; canvas.height=img.naturalHeight; cctx.drawImage(img,0,0);
+    if(!scanCanvas()) sstatus('Nessun QR valido trovato nell’immagine.','err'); };
+  img.src=URL.createObjectURL(f);
+};
+
+// ---- Navigazione a schede ----
+function showPage(name){
+  ['Login','Tak','Atak','Wintak','Takx','TakLogin','Onboard','Prod'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
+  document.querySelectorAll('.navbtn').forEach(b=> b.classList.toggle('active', b.dataset.page===name));
+  if(name==='Prod')     loadProducts();
+  if(name==='Atak')     loadExisting('atak','atak-civ');
+  if(name==='Wintak')   loadExisting('wintak','wintak-civ');
+  if(name==='Takx')     loadExisting('takx','takx-civ');
+  if(name==='Onboard')  loadOnboard();
+  if(name==='TakLogin'){ loadTakState(); loadTakGroups(); loadTakUsers(); }
+}
+document.querySelectorAll('.navbtn[data-page]').forEach(b=> b.onclick=()=>showPage(b.dataset.page));
+
+// ---- Protezione area riservata ----
+let protect = { isProtected:false, unlocked:true };
+const RESTRICTED_PAGES = ['Login','Tak','Atak','Wintak','TakLogin'];
+// Le azioni riservate (es. eliminazione) sono permesse solo se sbloccato o sito non protetto.
+function canModify(){ return !(protect.isProtected && !protect.unlocked); }
+async function loadProtect(){
+  try { protect = await (await fetch('api/protect/state')).json(); }
+  catch(e){ protect = { isProtected:false, unlocked:true }; }
+  if(protect.file){ $('protectFileHint').textContent=protect.file; $('protectFilePath').textContent=protect.file; }
+  applyProtect();
+  renderProtectCard();
+}
+function applyProtect(){
+  const locked = protect.isProtected && !protect.unlocked;
+  // tab riservati visibili solo se sbloccato (o sito non protetto)
+  document.querySelectorAll('.navbtn[data-page]').forEach(b=>{
+    if(RESTRICTED_PAGES.includes(b.dataset.page)) b.style.display = locked ? 'none' : '';
+  });
+  // pulsante lucchetto
+  const lb=$('lockBtn');
+  if(!protect.isProtected){ lb.style.display='none'; }
+  else { lb.style.display=''; lb.textContent = protect.unlocked ? '🔓 Blocca' : '🔒 Sblocca'; }
+  // se la pagina attiva è ora nascosta, vai su una pagina libera
+  if(locked){
+    const active=document.querySelector('.navbtn[data-page].active');
+    if(!active || RESTRICTED_PAGES.includes(active.dataset.page)) showPage('Onboard');
+  }
+  if(prodData) renderProd();   // aggiorna i pulsanti 🗑 nella pagina Prodotti
+}
+function renderProtectCard(){
+  const p=protect.isProtected;
+  $('protectStatus').textContent = p ? 'attiva ✓' : 'non attiva';
+  $('protectStatus').className = 'pill ' + (p ? 'ok' : 'err');
+  $('protectEnable').textContent = p ? 'Cambia password' : 'Proteggi sito';
+  $('protectPwHint').textContent = p ? '(inserisci la nuova per cambiarla)' : '';
+  show('protectDisable', p);
+}
+$('lockBtn').onclick = async ()=>{
+  if(protect.unlocked){
+    await fetch('api/lock',{method:'POST'});
+    await loadProtect(); msg('Sito bloccato.','ok');
+  } else { openUnlock(); }
+};
+function openUnlock(){
+  show('unlockMain',true); show('resetMain',false);
+  $('unlockErr').textContent=''; $('unlockPw').value='';
+  $('resetEmailHint').textContent = protect.hasEmail ? ' e inviato all\'email di recupero' + (protect.email?(' ('+protect.email+')'):'') : '';
+  $('unlockModal').style.display='flex'; $('unlockPw').focus();
+}
+$('unlockCancel').onclick = ()=>{ $('unlockModal').style.display='none'; };
+$('unlockOk').onclick = async ()=>{
+  const j = await (await fetch('api/unlock',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({password:$('unlockPw').value})})).json();
+  if(j.ok){ $('unlockModal').style.display='none'; $('unlockPw').value=''; await loadProtect(); msg('Sito sbloccato.','ok'); }
+  else { $('unlockErr').textContent = j.error || 'Password errata.'; }
+};
+$('unlockPw').addEventListener('keydown',e=>{ if(e.key==='Enter') $('unlockOk').click(); });
+$('forgotBtn').onclick = ()=>{ show('unlockMain',false); show('resetMain',true);
+  $('resetErr').textContent=''; $('resetReqState').textContent=''; };
+$('resetBack').onclick = ()=>{ show('unlockMain',true); show('resetMain',false); };
+$('resetReqBtn').onclick = async ()=>{
+  $('resetReqState').textContent='Generazione…'; $('resetReqState').className='muted';
+  const j = await (await fetch('api/protect/reset/request',{method:'POST'})).json();
+  if(!j.ok){ $('resetReqState').textContent=j.error||'Errore'; $('resetReqState').className='err'; return; }
+  let t='Codice generato: leggilo sul server (console o file reset-code.txt).';
+  if(j.sentTo) t='Codice inviato a '+j.sentTo+' (e disponibile sul server).';
+  else if(j.mailErr && protect.hasEmail) t='Codice generato sul server. Email non inviata: '+j.mailErr;
+  $('resetReqState').textContent=t; $('resetReqState').className='ok';
+};
+$('resetOk').onclick = async ()=>{
+  const j = await (await fetch('api/protect/reset/confirm',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({code:$('resetCode').value.trim(), newPassword:$('resetNewPw').value})})).json();
+  if(j.ok){ $('unlockModal').style.display='none'; $('resetCode').value=''; $('resetNewPw').value='';
+            await loadProtect(); msg('Password reimpostata, sito sbloccato.','ok'); }
+  else { $('resetErr').textContent = j.error || 'Errore'; }
+};
+$('protectEnable').onclick = async ()=>{
+  const j = await (await fetch('api/protect/enable',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({password:$('protectPw').value, email:$('protectEmail').value.trim()})})).json();
+  if(j.ok){ $('protectPw').value=''; await loadProtect(); msg('Protezione attivata.','ok'); }
+  else msg(j.error||'Errore','err');
+};
+$('protectDisable').onclick = async ()=>{
+  if(!confirm('Rimuovere la protezione del sito? Tutte le pagine torneranno libere.')) return;
+  const j = await (await fetch('api/protect/disable',{method:'POST'})).json();
+  if(j.ok){ await loadProtect(); msg('Protezione rimossa.','ok'); }
+  else msg(j.error||'Errore','err');
+};
+
+// ---- Loadout generico (ATAK-CIV / WinTAK) ----
+const loadoutEs={};
+function loadoutVersions(pfx, product){
+  return async ()=>{
+    const box=$(pfx+'Versions'); box.innerHTML='<span class="muted">Ricerca…</span>';
+    const j = await (await fetch('api/loadout/versions?product='+product)).json();
+    if(j.error){ box.innerHTML='<span class="err">'+j.error+'</span>'; return; }
+    if(!j.versions || !j.versions.length){ box.innerHTML='<span class="muted">Nessuna versione trovata.</span>'; return; }
+    box.innerHTML='';
+    j.versions.forEach(v=>{ const b=document.createElement('button'); b.className='pkg'; b.textContent='⬇ '+v.label+'  (plugin + prodotti)';
+      b.onclick=()=>loadoutDownload(pfx, product, v.id, v.label); box.appendChild(b); });
+  };
+}
+function lAppend(pfx,t){ const f=$(pfx+'Files'); const div=document.createElement('div'); div.textContent=t; f.appendChild(div); f.scrollTop=f.scrollHeight; }
+function loadoutDownload(pfx, product, id, label){
+  show(pfx+'DlCard',true); show(pfx+'Stop',true);
+  $(pfx+'Files').innerHTML=''; $(pfx+'Done').textContent=''; $(pfx+'Done').className='muted';
+  $(pfx+'Cmd').textContent='Loadout '+label;
+  $(pfx+'Phase').textContent='Avvio…'; $(pfx+'Bar').style.width='0%'; $(pfx+'Bar').classList.remove('indet');
+  const es=new EventSource('api/loadout/download?product='+product+'&version='+encodeURIComponent(id)); loadoutEs[pfx]=es;
+  es.onmessage=(e)=>{
+    const d=JSON.parse(e.data);
+    if(d.error){ $(pfx+'Done').textContent='Errore: '+d.error; $(pfx+'Done').className='err'; show(pfx+'Stop',false); es.close(); return; }
+    if(d.finished){ $(pfx+'Bar').classList.remove('indet'); $(pfx+'Bar').style.width='100%'; show(pfx+'Stop',false);
+      $(pfx+'Done').textContent='✓ Completato: '+d.products+' prodotti, '+d.plugins+' plugin estratti.'; $(pfx+'Done').className='ok';
+      es.close(); loadExisting(pfx,product); loadProducts(); return; }
+    if(d.dl){ const spd=d.speed?'  ·  '+fmt(d.speed)+'/s':''; const eta=fmtEta(d.eta); const e=eta?'  ·  ETA '+eta:'';
+      if(d.total>0){ $(pfx+'Bar').classList.remove('indet'); $(pfx+'Bar').style.width=((d.pct||0)*100).toFixed(0)+'%';
+        $(pfx+'Phase').textContent='Scaricamento zip… '+((d.pct||0)*100).toFixed(0)+'%  ('+fmt(d.done)+' / ~'+fmt(d.total)+')'+spd+e; }
+      else { $(pfx+'Bar').classList.add('indet'); $(pfx+'Phase').textContent='Scaricamento zip… '+fmt(d.done)+spd; }
+      return; }
+    if(d.ex){ $(pfx+'Bar').classList.remove('indet'); $(pfx+'Phase').textContent='Estrazione '+d.i+'/'+d.n;
+      $(pfx+'Bar').style.width=(d.i/d.n*100).toFixed(0)+'%'; lAppend(pfx,'✓ '+d.file+'  ('+fmt(d.size||0)+')'); return; }
+    if(d.line){ $(pfx+'Phase').textContent=d.line; lAppend(pfx,d.line); return; }
+  };
+  es.onerror=()=>{ show(pfx+'Stop',false); es.close(); };
+}
+function loadoutStop(pfx){
+  if(loadoutEs[pfx]){ loadoutEs[pfx].close(); loadoutEs[pfx]=null; }
+  $(pfx+'Bar').classList.remove('indet'); $(pfx+'Bar').style.width='0%';
+  $(pfx+'Done').textContent='⏹ Download interrotto (file parziale eliminato).'; $(pfx+'Done').className='err';
+  show(pfx+'Stop',false);
+}
+async function loadoutDeleteFile(product, rel){
+  if(!confirm('Eliminare '+rel+' ?')) return;
+  const j = await (await fetch('api/loadout/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({product, name:rel})})).json();
+  if(j.ok){ loadProducts(); loadExisting('atak','atak-civ'); loadExisting('wintak','wintak-civ'); loadExisting('takx','takx-civ'); if(takxCur) takxFiles(takxCur); }
+  else msg(j.error||'Errore eliminazione','err');
+}
+// Riempe un elenco con righe "🗑 nome (dimensione)".
+function fileListInto(el, product, items){
+  if(!items.length){ el.className='muted'; el.textContent='Nessun file.'; return; }
+  el.className='flist'; el.innerHTML='';
+  items.forEach(it=>{
+    const url='api/loadout/file?product='+encodeURIComponent(product)+'&name='+encodeURIComponent(it.rel);
+    const div=document.createElement('div'); div.className='frow';
+    const a=document.createElement('a'); a.className='fname'; a.textContent=(it.label||it.rel); a.href=url;
+    a.setAttribute('download',''); a.title='Scarica '+it.rel;
+    const sz=document.createElement('span'); sz.className='sz'; sz.textContent=fmt(it.size);
+    const dlb=document.createElement('button'); dlb.className='iconbtn dl'; dlb.textContent='⬇'; dlb.title='Scarica';
+    dlb.onclick=()=>{ const x=document.createElement('a'); x.href=url; x.download=''; document.body.appendChild(x); x.click(); x.remove(); };
+    div.appendChild(a); div.appendChild(sz); div.appendChild(dlb);
+    if(canModify()){   // eliminazione riservata: 🗑 solo se sbloccato o sito non protetto
+      const del=document.createElement('button'); del.className='iconbtn'; del.textContent='🗑'; del.title='Elimina '+it.rel;
+      del.onclick=()=>loadoutDeleteFile(product, it.rel);
+      div.appendChild(del);
+    }
+    el.appendChild(div);
+  });
+}
+async function loadExisting(pfx, product){
+  const j = await (await fetch('api/loadout/list?product='+product)).json();
+  const all=[].concat((j.products||[]).map(f=>({rel:'Products/'+f.name, label:'Products/'+f.name, size:f.size})),
+                      (j.plugins ||[]).map(f=>({rel:'Plugins/'+f.name,  label:'Plugins/'+f.name,  size:f.size})),
+                      (j.sdk     ||[]).map(f=>({rel:'SDK/'+f.name,      label:'SDK/'+f.name,      size:f.size})));
+  if(!all.length){ show(pfx+'ExistingWrap',false); $(pfx+'Existing').className='muted'; $(pfx+'Existing').textContent=''; return; }
+  show(pfx+'ExistingWrap',true);
+  fileListInto($(pfx+'Existing'), product, all);
+}
+$('atakLoad').onclick   = loadoutVersions('atak','atak-civ');
+$('wintakLoad').onclick = loadoutVersions('wintak','wintak-civ');
+$('atakStop').onclick   = ()=>loadoutStop('atak');
+$('wintakStop').onclick = ()=>loadoutStop('wintak');
+
+// ---- TAKX-CIV (installer diretti per versione, niente loadout) ----
+let takxCur=null, takxEs=null;
+async function takxVersions(){
+  const box=$('takxVersions'); box.innerHTML='<span class="muted">Ricerca…</span>'; $('takxAssets').innerHTML='';
+  const j = await (await fetch('api/takx/versions')).json();
+  if(j.error){ box.innerHTML='<span class="err">'+j.error+'</span>'; return; }
+  if(!j.versions || !j.versions.length){ box.innerHTML='<span class="muted">Nessuna versione trovata.</span>'; return; }
+  box.innerHTML='';
+  const sel=document.createElement('select');
+  sel.style.cssText='width:100%; max-width:340px; background:#0f1419; color:#e6e6e6; border:1px solid #2a3441; border-radius:8px; padding:.4rem;';
+  j.versions.forEach(v=>{ const o=document.createElement('option'); o.value=v.id; o.textContent=v.label; sel.appendChild(o); });
+  if(takxCur && j.versions.some(v=>v.id===takxCur)) sel.value=takxCur;
+  sel.onchange=()=>takxFiles(sel.value);
+  box.appendChild(sel);
+  takxFiles(sel.value);
+}
+async function takxFiles(ver){
+  takxCur=ver;
+  const box=$('takxAssets'); box.innerHTML='<span class="muted">Lettura file della versione…</span>';
+  const j = await (await fetch('api/takx/files?version='+encodeURIComponent(ver))).json();
+  if(takxCur!==ver) return;   // nel frattempo è stata scelta un'altra versione
+  if(j.error){ box.innerHTML='<span class="err">'+j.error+'</span>'; return; }
+  if(!j.files || !j.files.length){ box.innerHTML='<span class="muted">Nessun file per questa versione.</span>'; return; }
+  box.innerHTML='';
+  j.files.forEach(f=>{
+    const mine = f.host && f.kind==='installer';
+    const b=document.createElement('button'); b.className='pkg'+(mine?' rec':'')+(f.downloaded?' dl':'');
+    b.title=f.sha256 ? 'SHA256: '+f.sha256 : 'Nessun SHA256 pubblicato';
+    const tag=document.createElement('span'); tag.className='tag'+(f.downloaded?' dl':'');
+    tag.textContent = f.downloaded ? '✓ scaricato ('+fmt(f.localSize)+')' : (mine ? 'questo sistema' : '');
+    b.appendChild(tag);
+    b.appendChild(document.createTextNode('⬇ '+(f.platform?f.platform+' — ':'')+f.name+(f.size?'  ('+f.size+')':'')));
+    b.onclick=()=>{ if(f.downloaded && !confirm(f.name+' è già presente. Scaricarlo di nuovo?')) return; takxDownload(ver, f.name); };
+    box.appendChild(b);
+  });
+}
+function takxDownload(ver, name){
+  if(takxEs){ takxEs.close(); takxEs=null; }
+  show('takxDlCard',true); show('takxStop',true);
+  $('takxFiles').innerHTML=''; $('takxDone').textContent=''; $('takxDone').className='muted';
+  $('takxCmd').textContent=name;
+  $('takxPhase').textContent='Avvio…'; $('takxBar').style.width='0%'; $('takxBar').classList.remove('indet');
+  const es=new EventSource('api/takx/download?version='+encodeURIComponent(ver)+'&file='+encodeURIComponent(name)); takxEs=es;
+  es.onmessage=(e)=>{
+    const d=JSON.parse(e.data);
+    if(d.error){ $('takxDone').textContent='Errore: '+d.error; $('takxDone').className='err'; show('takxStop',false); es.close(); takxEs=null; return; }
+    if(d.finished){ $('takxBar').classList.remove('indet'); $('takxBar').style.width='100%'; show('takxStop',false);
+      $('takxDone').textContent='✓ Completato: '+d.path+' ('+fmt(d.size)+')'+(d.verified?' — SHA256 verificato':''); $('takxDone').className='ok';
+      es.close(); takxEs=null; loadExisting('takx','takx-civ'); loadProducts(); takxFiles(ver); return; }
+    if(d.dl){ const spd=d.speed?'  ·  '+fmt(d.speed)+'/s':''; const eta=fmtEta(d.eta); const t=eta?'  ·  ETA '+eta:'';
+      if(d.total>0){ $('takxBar').classList.remove('indet'); $('takxBar').style.width=((d.pct||0)*100).toFixed(0)+'%';
+        $('takxPhase').textContent='Scaricamento… '+((d.pct||0)*100).toFixed(0)+'%  ('+fmt(d.done)+' / '+fmt(d.total)+')'+spd+t; }
+      else { $('takxBar').classList.add('indet'); $('takxPhase').textContent='Scaricamento… '+fmt(d.done)+spd; }
+      return; }
+    if(d.line){ $('takxPhase').textContent=d.line; lAppend('takx',d.line); return; }
+  };
+  es.onerror=()=>{ show('takxStop',false); es.close(); takxEs=null; };
+}
+$('takxLoad').onclick = takxVersions;
+$('takxStop').onclick = ()=>{ if(takxEs){ takxEs.close(); takxEs=null; } loadoutStop('takx'); };
+
+// ---- Pagina Prodotti & Plugin (ATAK + WinTAK + TAKX) ----
+let prodData=null, prodFilter='';
+async function loadProducts(){
+  const a = await (await fetch('api/loadout/list?product=atak-civ')).json();
+  const w = await (await fetch('api/loadout/list?product=wintak-civ')).json();
+  const x = await (await fetch('api/loadout/list?product=takx-civ')).json();
+  prodData={a,w,x}; renderProd();
+}
+function renderProd(){
+  if(!prodData) return;
+  const f=prodFilter.trim().toLowerCase();
+  const sec=(el,cnt,product,arr,sub)=>{
+    let items=(arr||[]).map(x=>({rel:sub+'/'+x.name, label:x.name, size:x.size}));
+    if(f) items=items.filter(it=>it.label.toLowerCase().includes(f));
+    $(cnt).textContent = items.length ? '('+items.length+')' : '';
+    fileListInto($(el), product, items);
+  };
+  sec('prodAtakProducts','cntAtakProducts','atak-civ', prodData.a.products,'Products');
+  sec('prodAtakPlugins','cntAtakPlugins','atak-civ', prodData.a.plugins,'Plugins');
+  sec('prodWintakProducts','cntWintakProducts','wintak-civ', prodData.w.products,'Products');
+  sec('prodWintakPlugins','cntWintakPlugins','wintak-civ', prodData.w.plugins,'Plugins');
+  sec('prodTakxProducts','cntTakxProducts','takx-civ', prodData.x.products,'Products');
+  sec('prodTakxSdk','cntTakxSdk','takx-civ', prodData.x.sdk,'SDK');
+}
+$('prodSearch').oninput = e=>{ prodFilter=e.target.value; renderProd(); };
+$('prodRefresh').onclick = loadProducts;
+
+// ---- ATAK Onboarding (sezioni lette dalle sottocartelle) ----
+function escHtml(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function mdInline(s){
+  return s
+    .replace(/`([^`]+)`/g,(m,c)=>'<code>'+c+'</code>')
+    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g,'<img alt="$1" src="$2" style="max-width:100%;border-radius:8px;">')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>')
+    .replace(/\*([^*]+)\*/g,'<i>$1</i>')
+    .replace(/__([^_]+)__/g,'<b>$1</b>');
+}
+// Mini renderer Markdown → HTML (titoli, liste, hr, paragrafi, grassetto/corsivo, link, immagini).
+function mdToHtml(src){
+  const lines = escHtml(src).replace(/\r\n/g,'\n').split('\n');
+  let html='', inList=false, listTag='';
+  const closeList=()=>{ if(inList){ html+='</'+listTag+'>'; inList=false; } };
+  for(const raw of lines){
+    const line=raw.replace(/\s+$/,''); let m;
+    if(/^\s*$/.test(line)){ closeList(); continue; }
+    if(m=line.match(/^(#{1,6})\s+(.*)$/)){ closeList(); const n=m[1].length; html+='<h'+n+'>'+mdInline(m[2])+'</h'+n+'>'; continue; }
+    if(/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)){ closeList(); html+='<hr>'; continue; }
+    if(m=line.match(/^\s*[-*]\s+(.*)$/)){ if(!inList||listTag!=='ul'){ closeList(); inList=true; listTag='ul'; html+='<ul>'; } html+='<li>'+mdInline(m[1])+'</li>'; continue; }
+    if(m=line.match(/^\s*\d+\.\s+(.*)$/)){ if(!inList||listTag!=='ol'){ closeList(); inList=true; listTag='ol'; html+='<ol>'; } html+='<li>'+mdInline(m[1])+'</li>'; continue; }
+    closeList(); html+='<p>'+mdInline(line)+'</p>';
+  }
+  closeList();
+  return html;
+}
+async function loadOnboard(){
+  const box=$('onboardSections'); box.innerHTML='<div class="muted">Lettura cartelle…</div>';
+  let j;
+  try { j = await (await fetch('api/onboard/sections')).json(); }
+  catch(e){ show('onbIntro',false); box.innerHTML='<div class="err">Errore: '+e+'</div>'; return; }
+  $('onbBasePath').textContent = j.base || '—';
+  if(j.error){ show('onbIntro',false); box.innerHTML='<div class="err">'+j.error+'</div>'; return; }
+  const secs=j.sections||[];
+  if(!secs.length){
+    show('onbIntro',true);   // struttura attesa non trovata → mostra le istruzioni
+    box.innerHTML='';
+    return;
+  }
+  show('onbIntro',false);    // struttura trovata → niente intestazione/descrizione/Aggiorna
+  box.innerHTML='';
+  // Barra di sotto-tab (una per sezione) + area contenuto della sezione attiva.
+  const bar=document.createElement('div'); bar.className='subnav';
+  const content=document.createElement('div');
+  box.appendChild(bar); box.appendChild(content);
+
+  function renderSection(s){
+    content.innerHTML='';
+    const card=document.createElement('div'); card.className='card';
+    if(s.md){ const md=document.createElement('div'); md.className='mdbody'; md.innerHTML=mdToHtml(s.md); card.appendChild(md); }
+    if(s.files && s.files.length){
+      const fl=document.createElement('div'); fl.className='flist'; fl.style.marginTop='.6rem';
+      s.files.forEach(f=>{
+        const url='api/onboard/file?section='+encodeURIComponent(s.name)+'&name='+encodeURIComponent(f.name);
+        const row=document.createElement('div'); row.className='frow';
+        const a=document.createElement('a'); a.className='fname'; a.textContent=f.name; a.href=url; a.setAttribute('download',''); a.title='Scarica '+f.name;
+        const sz=document.createElement('span'); sz.className='sz'; sz.textContent=fmt(f.size);
+        const dlb=document.createElement('button'); dlb.className='iconbtn dl'; dlb.textContent='⬇'; dlb.title='Scarica';
+        dlb.onclick=()=>{ const x=document.createElement('a'); x.href=url; x.download=''; document.body.appendChild(x); x.click(); x.remove(); };
+        row.appendChild(a); row.appendChild(sz); row.appendChild(dlb);
+        fl.appendChild(row);
+      });
+      card.appendChild(fl);
+    } else {
+      const e=document.createElement('div'); e.className='muted'; e.style.marginTop='.5rem'; e.textContent='Nessun file da scaricare in questa cartella.';
+      card.appendChild(e);
+    }
+    content.appendChild(card);
+  }
+
+  secs.forEach((s,i)=>{
+    const b=document.createElement('button'); b.className='navbtn'+(i===0?' active':''); b.textContent=s.name;
+    b.onclick=()=>{ bar.querySelectorAll('.navbtn').forEach(x=>x.classList.remove('active')); b.classList.add('active'); renderSection(s); };
+    bar.appendChild(b);
+  });
+  renderSection(secs[0]);
+}
+$('onbRefresh').onclick = loadOnboard;
+
+// ---- Login TAK (gestione utenti TAK Server via API admin) ----
+async function loadTakState(){
+  let j; try{ j = await (await fetch('api/tak/state')).json(); }catch(e){ return; }
+  $('takUrl').value  = j.url || '';
+  $('takUser').value = j.user || '';
+  $('takPassHint').textContent = j.configured ? '(salvata — lascia vuoto per mantenerla)' : '';
+  $('takCfgStatus').textContent = j.configured ? 'configurata ✓' : 'da configurare';
+  $('takCfgStatus').className = 'pill ' + (j.configured ? 'ok' : 'err');
+}
+$('takSaveCfg').onclick = async ()=>{
+  const j = await (await fetch('api/tak/config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({url:$('takUrl').value.trim(), user:$('takUser').value.trim(), pass:$('takPass').value})})).json();
+  if(j.ok){ $('takPass').value=''; msg('Configurazione TAK salvata.','ok'); loadTakState(); }
+  else msg(j.error||'Errore','err');
+};
+$('takVerify').onclick = async ()=>{
+  $('takVerState').textContent='Verifica…'; $('takVerState').className='muted';
+  const j = await (await fetch('api/tak/version')).json();
+  if(j.ok){ $('takVerState').textContent='✓ Connesso — '+j.version; $('takVerState').className='ok'; }
+  else { $('takVerState').textContent='✗ '+(j.error||'Errore')+(j.body?(' — '+j.body):''); $('takVerState').className='err'; }
+};
+async function loadTakGroups(){
+  const sel=$('newGroups'); if(!sel) return;
+  let j; try{ j = await (await fetch('api/tak/groups')).json(); }catch(e){ j={groups:['__ANON__']}; }
+  sel.innerHTML='';
+  (j.groups||['__ANON__']).forEach(g=>{ const o=document.createElement('option'); o.value=g; o.textContent=g;
+    if(g==='__ANON__') o.selected=true; sel.appendChild(o); });
+}
+async function loadTakUsers(){
+  const box=$('takUsers'); box.className='muted'; box.textContent='Caricamento…';
+  let j; try{ j = await (await fetch('api/tak/users')).json(); }catch(e){ box.className='err'; box.textContent='Errore di rete.'; return; }
+  if(!j.ok){ box.className='err'; box.textContent=(j.error||'Errore')+(j.body?(' — '+j.body):''); return; }
+  if(!j.users || !j.users.length){ box.className='muted'; box.textContent='Nessun login trovato.'; return; }
+  box.className='flist'; box.innerHTML='';
+  j.users.forEach(u=>{
+    const row=document.createElement('div'); row.className='frow';
+    const n=document.createElement('span'); n.className='fname'; n.textContent=u; n.title=u;
+    const rb=document.createElement('button'); rb.className='iconbtn dl'; rb.textContent='🔑'; rb.title='Reset password';
+    rb.onclick=()=>resetTakPw(u);
+    const db=document.createElement('button'); db.className='iconbtn'; db.textContent='🗑'; db.title='Elimina login';
+    db.onclick=()=>delTakUser(u);
+    const sp=document.createElement('span'); sp.className='sz';
+    row.appendChild(n); row.appendChild(sp); row.appendChild(rb); row.appendChild(db);
+    box.appendChild(row);
+  });
+}
+$('takUsersRefresh').onclick = loadTakUsers;
+$('autoPw').onchange = ()=> show('manualPwWrap', !$('autoPw').checked);
+$('genPw').onclick = ()=>{ $('newPw').value = genClientPw(); };
+function genClientPw(){
+  const lo='abcdefghijkmnpqrstuvwxyz', up='ABCDEFGHJKLMNPQRSTUVWXYZ', di='23456789', sp='-_!@#$%^&*()+=';
+  const all=lo+up+di+sp; const pick=s=>s[Math.floor(Math.random()*s.length)];
+  let a=[pick(lo),pick(up),pick(di),pick(sp)];
+  while(a.length<18) a.push(pick(all));
+  for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; }
+  return a.join('');
+}
+function showTakCreds(title, user, pass){
+  const el=$('takActionResult');
+  el.className='card'; el.style.borderColor='#1f6feb';
+  el.innerHTML='<div style="margin-bottom:.4rem;"><b style="color:#7ee787;">✓ '+title+'</b></div>';
+  const mk=(label,val)=>{
+    const d=document.createElement('div'); d.style.margin='.25rem 0';
+    const s=document.createElement('span'); s.className='muted'; s.textContent=label+': ';
+    const c=document.createElement('code'); c.textContent=val; c.style.fontSize='.95rem'; c.style.userSelect='all';
+    const b=document.createElement('button'); b.className='iconbtn dl'; b.textContent='📋'; b.title='Copia';
+    b.onclick=()=>{ navigator.clipboard.writeText(val).then(()=>msg('Copiato negli appunti.','ok')); };
+    d.appendChild(s); d.appendChild(c); d.appendChild(document.createTextNode(' ')); d.appendChild(b); return d;
+  };
+  el.appendChild(mk('Utente', user));
+  el.appendChild(mk('Password', pass));
+  const note=document.createElement('div'); note.className='muted'; note.style.fontSize='.78rem'; note.style.marginTop='.3rem';
+  note.textContent='Annota o copia ora la password: non sarà più recuperabile.';
+  el.appendChild(note);
+}
+$('createUser').onclick = async ()=>{
+  const username=$('newUser').value.trim();
+  if(!username){ msg('Username obbligatorio.','err'); return; }
+  const groups=[...$('newGroups').selectedOptions].map(o=>o.value);
+  const auto=$('autoPw').checked;
+  const body={ username, groups, password: auto ? '' : $('newPw').value };
+  const j = await (await fetch('api/tak/user',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+  if(j.ok){ showTakCreds('Login creato', j.username, j.password); $('newUser').value=''; $('newPw').value=''; loadTakUsers(); }
+  else msg(j.error||'Errore creazione','err');
+};
+async function resetTakPw(u){
+  if(!confirm('Reset password per «'+u+'»?\nVerrà generata una nuova password conforme.')) return;
+  const j = await (await fetch('api/tak/password',{method:'PUT',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({username:u, password:''})})).json();
+  if(j.ok) showTakCreds('Password reimpostata per '+j.username, j.username, j.password);
+  else msg(j.error||'Errore reset','err');
+}
+async function delTakUser(u){
+  if(!confirm('Eliminare il login «'+u+'» ?')) return;
+  const j = await (await fetch('api/tak/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name:u})})).json();
+  if(j.ok){ msg('Login eliminato.','ok'); loadTakUsers(); }
+  else msg(j.error||'Errore eliminazione','err');
+}
+
+refresh();
+loadLocal();   // all'avvio: se c'è già un .deb in ~/Scaricati, mostralo pronto all'installazione
+</script>
+</body>
+</html>
+""";
+}
+
+
+// =============================================================================
+//  TIPI
+// =============================================================================
+record Package(string Filename, string Url);
+record EncryptedConfig(string Username, string Password, string? TotpSeed,
+                       string? VersionFile = null, string? VersionManual = null,
+                       string? AccessPasswordHash = null, string? DlDir = null,
+                       string? OnboardDir = null,
+                       string? TakApiUrl = null, string? TakAdminUser = null, string? TakAdminPass = null);
+record OtpEntry(string Secret, string Name, string Issuer);
+record CredsDto(string? Username, string? Password);
+record TextDto(string? Text);
+record OtpDto(string? Code);
+record InstalledDto(string? Version, string? Path);
+record AuthDto(string? Password);
+record NameDto(string? Name);
+record LoadoutDelDto(string? Product, string? Name);
+record TakConfigDto(string? Url, string? User, string? Pass);
+record TakUserDto(string? Username, string? Password, string[]? Groups);
+record ProtectDto(string? Password, string? Email);
+record ResetDto(string? Code, string? NewPassword);
+record Protection(string Salt, string Hash, int Iter, string? Email,
+                  string? ResetSalt, string? ResetHash, long ResetExpiresUnix);

@@ -1,0 +1,12 @@
+# Build
+bin/
+obj/
+publish/
+
+# Locale / sensibili
+.claude/
+Esempio/
+_eitxt/
+*.p12
+*.pfx
+*.har

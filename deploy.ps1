@@ -1,0 +1,39 @@
+# =============================================================================
+#  deploy.ps1 — eseguito su WINDOWS.
+#  Copia i sorgenti aggiornati sul server e lancia la pubblicazione + riavvio.
+#
+#  Uso:   .\deploy.ps1
+#         .\deploy.ps1 -RemoteHost 10.147.19.5 -RemoteUser takadmin
+#
+#  Richiede il client OpenSSH (incluso in Windows 10/11: ssh, scp).
+# =============================================================================
+param(
+  [string]$RemoteUser = "takadmin",
+  [string]$RemoteHost = "10.147.19.5",
+  [string]$RemoteDir  = "/home/takadmin/takupdater",
+  [string]$LocalDir   = $PSScriptRoot
+)
+
+$ErrorActionPreference = "Stop"
+$dest = "$RemoteUser@$RemoteHost"
+
+# Solo i file sorgente (niente bin/obj/publish: si ricompila sul server).
+$files = @("Program.cs", "TakUpdater.csproj", "takupdater.sh", "updateApp.sh", "logo.png", "README.md")
+
+Write-Host "==> Copia sorgenti su ${dest}:$RemoteDir" -ForegroundColor Cyan
+foreach ($f in $files) {
+    $p = Join-Path $LocalDir $f
+    if (Test-Path $p) {
+        Write-Host "    - $f"
+        scp $p "${dest}:$RemoteDir/"
+        if ($LASTEXITCODE -ne 0) { throw "scp fallito per $f" }
+    }
+}
+
+Write-Host "==> Pubblicazione + riavvio sul server" -ForegroundColor Cyan
+# -t alloca un TTY: serve a 'sudo' (in updateApp.sh) per chiedere la password.
+# Normalizza i fine-riga degli script (creati su Windows = CRLF) e lancia l'update.
+ssh -t $dest "cd '$RemoteDir' && sed -i 's/\r`$//' updateApp.sh takupdater.sh && bash updateApp.sh"
+if ($LASTEXITCODE -ne 0) { throw "Aggiornamento remoto fallito" }
+
+Write-Host "==> Fatto. App: https://$RemoteHost/takupdater" -ForegroundColor Green

@@ -1,0 +1,87 @@
+# TAK.gov Updater v1.2 — Cross Platform
+
+Funziona su **Linux (Ubuntu 22.04/24.04)** e **Windows 10/11**.
+Il `.csproj` rileva automaticamente il sistema operativo e scarica
+il runtime OpenCV corretto — non serve toccare nulla.
+
+---
+
+## Installazione .NET 8
+
+### Linux (Ubuntu)
+```bash
+sudo apt-get update
+sudo apt-get install -y dotnet-sdk-8.0 libopencv-dev
+dotnet --version   # deve rispondere 8.0.x
+```
+
+### Windows
+Scarica e installa da: https://dotnet.microsoft.com/download/dotnet/8.0
+(scegli ".NET SDK 8.0 — Windows x64 Installer")
+
+Verifica dal terminale (PowerShell o CMD):
+```powershell
+dotnet --version
+```
+
+---
+
+## Setup progetto
+
+```bash
+mkdir ~/takupdater && cd ~/takupdater   # Linux
+# oppure
+mkdir C:\takupdater && cd C:\takupdater  # Windows
+
+# Copia Program.cs e TakUpdater.csproj in questa cartella, poi:
+dotnet restore
+```
+
+---
+
+## Comandi disponibili
+
+```bash
+# Login + selezione pacchetto + download
+dotnet run
+
+# Importa seed TOTP da file immagine (screenshot del QR)
+dotnet run -- --setup-totp /percorso/screenshot.png     # Linux
+dotnet run -- --setup-totp C:\Users\utente\qr.png       # Windows
+
+# Importa seed TOTP da webcam live
+dotnet run -- --setup-totp --camera
+
+# Webcam su indice specifico (se ne hai più di una)
+dotnet run -- --setup-totp --camera 1
+
+# Reset credenziali salvate
+dotnet run -- --reset
+```
+
+---
+
+## Dove viene salvata la config
+
+| Sistema  | Percorso                                      |
+|----------|-----------------------------------------------|
+| Linux    | `~/.takupdater/config.json`                   |
+| Windows  | `C:\Users\<utente>\.takupdater\config.json`   |
+
+Le credenziali e il seed TOTP sono cifrati AES-256.
+La chiave è derivata dall'ID univoco della macchina — il file
+config è inutile su qualsiasi altro computer.
+
+---
+
+## Webcam non trovata?
+
+```bash
+# Linux — verifica indici disponibili
+ls /dev/video*
+
+# Prova indice alternativo
+dotnet run -- --setup-totp --camera 1
+```
+
+Su Windows la webcam 0 è quasi sempre quella integrata/USB principale.
