@@ -152,6 +152,7 @@ app.MapGet ("/api/loadout/download",(HttpContext c, string product, string versi
 app.MapGet ("/api/loadout/list",    (string product) => Results.Json(Engine.LoadoutList(product)));
 app.MapPost("/api/loadout/delete",  (LoadoutDelDto dto) => Engine.LoadoutDelete(dto));
 app.MapPost("/api/loadout/delete-version", (LoadoutVerDelDto dto) => Engine.LoadoutDeleteVersion(dto));
+app.MapGet ("/api/loadout/zip",     (HttpContext c, string? product, string? version) => Engine.LoadoutZipAsync(c, product, version));
 app.MapGet ("/api/loadout/file",    (string product, string name) => Engine.ServeLoadoutFile(product, name));
 app.MapGet ("/api/version",         () => Results.Json(Engine.AppVersionInfo()));
 app.MapGet ("/api/update/check",    (bool? force) => Engine.UpdateCheckAsync(force == true));
@@ -1074,6 +1075,47 @@ static class Engine
         if ((m = Regex.Match(name, @"(\d+\.\d+\.\d+)(?:\.\d+)?\.(?:wpk|exe|msi|sh|zip|jar)$", RegexOptions.IgnoreCase)).Success) return m.Groups[1].Value;
         if (isProduct && (m = Regex.Match(name, @"[_\-](\d+\.\d+\.\d+)[_\-.]")).Success) return m.Groups[1].Value;
         return null;
+    }
+
+    // Zip al volo di prodotto + plugin di una versione (download unico per gli operatori).
+    public static async Task LoadoutZipAsync(HttpContext ctx, string? product, string? version)
+    {
+        if (!ValidProduct(product) || !Regex.IsMatch(version ?? "", @"^\d+\.\d+\.\d+$")) { ctx.Response.StatusCode = 400; return; }
+        var baseDir = LoadoutDir(product!);
+        var files = new List<(string full, string entry, DateTime mtime)>();
+        foreach (var sub in new[] { "Products", "Plugins" })
+        {
+            var d = Path.Combine(baseDir, sub);
+            if (!Directory.Exists(d)) continue;
+            foreach (var f in new DirectoryInfo(d).GetFiles("*", SearchOption.AllDirectories).OrderBy(f => f.FullName))
+            {
+                var rel = Path.GetRelativePath(d, f.FullName).Replace('\\', '/');
+                if (HostVersion(rel, sub != "Plugins") == version) files.Add((f.FullName, sub + "/" + rel, f.LastWriteTime));
+            }
+        }
+        if (files.Count == 0) { ctx.Response.StatusCode = 404; return; }
+
+        var name = $"{Products[product!].label}-{version}.zip";
+        ctx.Response.ContentType = "application/zip";
+        ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{name}\"";
+        ctx.Response.Headers.CacheControl = "no-store";
+        // ZipArchive scrive in modo sincrono sullo stream di risposta.
+        var bodyCtl = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpBodyControlFeature>();
+        if (bodyCtl is not null) bodyCtl.AllowSynchronousIO = true;
+        try
+        {
+            using var za = new ZipArchive(ctx.Response.Body, ZipArchiveMode.Create, leaveOpen: true);
+            foreach (var (full, entry, mtime) in files)
+            {
+                var e = za.CreateEntry(entry, CompressionLevel.NoCompression);   // apk/exe sono già compressi
+                e.LastWriteTime = mtime;
+                await using var es = e.Open();
+                await using var fs = File.OpenRead(full);
+                await fs.CopyToAsync(es, ctx.RequestAborted);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }   // client disconnesso
     }
 
     // Elimina tutti i file (prodotti, plugin, SDK) di una versione; con KeepLatest=true
@@ -2890,6 +2932,23 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   .frow .iconbtn { margin:0; text-align:center; }
   .prodsearch { width:100%; max-width:340px; margin:.4rem 0 .2rem; }
   .prodtools { display:flex; gap:.4rem; align-items:center; flex-wrap:wrap; }
+  .vhead { display:flex; align-items:center; gap:.7rem; flex-wrap:wrap; margin-bottom:.3rem; }
+  .vhead h2 { margin:0; }
+  .vhead select { background:#0f1419; color:#e6e6e6; border:1px solid #2a3441; border-radius:8px; padding:.3rem .5rem; width:auto; margin:0; }
+  .vhead .vbadge { font-size:.75rem; padding:.12rem .55rem; border-radius:999px; background:#13251a; color:#5ed17a; }
+  .vhead .vbadge.old { background:#2a2212; color:#e3a008; }
+  a.bigdl { display:block; text-align:center; background:#1f6feb; color:#fff; border-radius:10px; padding:.75rem 1rem; font-weight:700; text-decoration:none; margin:.7rem 0 .3rem; }
+  a.bigdl:hover { background:#388bfd; }
+  a.bigdl small { display:block; font-weight:400; opacity:.85; font-size:.78rem; margin-top:.15rem; }
+  .flist.big .frow .fname { font-size:.95rem; font-weight:600; }
+  .frow .fsub { display:block; color:#7d8a97; font-size:.72rem; font-weight:400; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .vsearch { width:100%; max-width:300px; margin:0 0 .4rem; }
+  details.more { margin-top:.8rem; }
+  details.more > summary { cursor:pointer; color:#9aa6b2; font-size:.88rem; }
+  .adminonly { border-top:1px dashed #3a4656; margin-top:1rem; padding-top:.6rem; }
+  .admintitle { color:#e3a008; font-weight:700; font-size:.9rem; margin:.2rem 0 .5rem; }
+  .vadmin { display:flex; gap:.4rem; flex-wrap:wrap; margin-top:.9rem; padding-top:.6rem; border-top:1px dashed #2a3441; }
+  .vadmin button { margin:0; }
   .prodtools .prodsearch { flex:1; margin:0; }
   .prodtools button { margin:0; }
   .prodtabs { display:flex; gap:.4rem; flex-wrap:wrap; margin:.2rem 0 .7rem; }
@@ -2928,7 +2987,6 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
     <button class="navbtn" data-page="Takx">TAKX</button>
     <button class="navbtn" data-page="TakLogin">Login TAK</button>
     <button class="navbtn" data-page="Onboard">ATAK Onboarding</button>
-    <button class="navbtn" data-page="Prod">Prodotti &amp; Plugin</button>
     <button class="navbtn lockbtn" id="lockBtn" style="display:none;"></button>
   </div>
   <div id="msg"></div>
@@ -2993,8 +3051,8 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   <div class="card" id="protectCard">
     <h2>🔒 Protezione sito <span class="pill" id="protectStatus">—</span></h2>
     <div class="muted" style="font-size:.85rem;">
-      Protegge l'area riservata (<b>Accesso</b>, <b>TAK Server</b>, <b>ATAK-CIV</b>, <b>WinTAK</b>, <b>TAKX</b>).
-      Le pagine <b>ATAK Onboarding</b> e <b>Prodotti &amp; Plugin</b> restano libere per tutti.
+      Protegge l'area riservata (<b>Accesso</b>, <b>TAK Server</b>, <b>Login TAK</b> e la gestione dei download).
+      Le schede <b>ATAK-CIV</b>, <b>WinTAK</b>, <b>TAKX</b> (download per gli operatori) e <b>ATAK Onboarding</b> restano libere per tutti.
       Lo sblocco avviene con il pulsante <b>🔒</b> in alto a destra.
     </div>
     <label>Password di protezione <span class="muted" id="protectPwHint"></span></label>
@@ -3133,21 +3191,19 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   </div>
   </div><!-- /pageTak -->
 
-  <!-- PAGINA ATAK-CIV -->
+  <!-- PAGINA ATAK-CIV: vista operatori + gestione (se sbloccato) -->
   <div id="pageAtak" style="display:none;">
-    <div class="card">
-      <h2>ATAK-CIV — plugin &amp; prodotti</h2>
-      <div class="muted" style="font-size:.85rem;">
-        Scarica lo zip del loadout (core + flavor + plugin compatibili) da tak.gov ed estrae
-        <code>Plugins</code> e <code>Products</code> in <code>~/Scaricati/ATAK</code>.
+    <div class="card"><div id="atakView" class="muted">Caricamento…</div></div>
+    <div class="adminonly">
+      <div class="admintitle">🔧 Gestione download ATAK-CIV (riservata)</div>
+      <div class="card">
+        <div class="muted" style="font-size:.85rem;">
+          Scarica da tak.gov il loadout di una versione (prodotto + plugin compatibili): i file
+          compaiono subito nella scheda qui sopra, pronti per gli operatori.
+        </div>
+        <button id="atakLoad" style="margin-top:.6rem;">Cerca versioni ATAK-CIV</button>
+        <div id="atakVersions" style="margin-top:.6rem;"></div>
       </div>
-      <button id="atakLoad" style="margin-top:.6rem;">Cerca versioni ATAK-CIV</button>
-      <div id="atakVersions" style="margin-top:.6rem;"></div>
-      <div id="atakExistingWrap" class="hidden" style="margin-top:.8rem;">
-        <div class="muted">File già presenti in <code>~/Scaricati/ATAK</code>:</div>
-        <div id="atakExisting" class="flist" style="max-height:260px; overflow:auto;"></div>
-      </div>
-    </div>
     <div class="card hidden" id="atakDlCard">
       <h2>Download &amp; estrazione</h2>
       <div id="atakCmd" class="muted"></div>
@@ -3157,22 +3213,22 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <div id="atakFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
       <div id="atakDone" class="muted" style="margin-top:.4rem;"></div>
     </div>
+    </div>
   </div>
 
-  <!-- PAGINA WinTAK -->
+  <!-- PAGINA WinTAK: vista operatori + gestione (se sbloccato) -->
   <div id="pageWintak" style="display:none;">
-    <div class="card">
-      <h2>WinTAK-CIV — plugin &amp; prodotti</h2>
-      <div class="muted" style="font-size:.85rem;">
-        Scarica lo zip del loadout da tak.gov ed estrae <code>Plugins</code> e <code>Products</code> in <code>~/Scaricati/WINTAK</code>.
+    <div class="card"><div id="wintakView" class="muted">Caricamento…</div></div>
+    <div class="adminonly">
+      <div class="admintitle">🔧 Gestione download WinTAK-CIV (riservata)</div>
+      <div class="card">
+        <div class="muted" style="font-size:.85rem;">
+          Scarica da tak.gov il loadout di una versione (installer + plugin): i file compaiono
+          subito nella scheda qui sopra, pronti per gli operatori.
+        </div>
+        <button id="wintakLoad" style="margin-top:.6rem;">Cerca versioni WinTAK</button>
+        <div id="wintakVersions" style="margin-top:.6rem;"></div>
       </div>
-      <button id="wintakLoad" style="margin-top:.6rem;">Cerca versioni WinTAK</button>
-      <div id="wintakVersions" style="margin-top:.6rem;"></div>
-      <div id="wintakExistingWrap" class="hidden" style="margin-top:.8rem;">
-        <div class="muted">File già presenti in <code>~/Scaricati/WINTAK</code>:</div>
-        <div id="wintakExisting" class="flist" style="max-height:260px; overflow:auto;"></div>
-      </div>
-    </div>
     <div class="card hidden" id="wintakDlCard">
       <h2>Download &amp; estrazione</h2>
       <div id="wintakCmd" class="muted"></div>
@@ -3182,25 +3238,23 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <div id="wintakFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
       <div id="wintakDone" class="muted" style="margin-top:.4rem;"></div>
     </div>
+    </div>
   </div>
 
-  <!-- PAGINA TAKX -->
+  <!-- PAGINA TAKX: vista operatori + gestione (se sbloccato) -->
   <div id="pageTakx" style="display:none;">
-    <div class="card">
-      <h2>TAKX-CIV — installer</h2>
-      <div class="muted" style="font-size:.85rem;">
-        Scarica da tak.gov gli installer TAKX (Windows <code>.exe</code>, Linux <code>.sh</code>) e le risorse
-        sviluppatore della versione scelta in <code>~/Scaricati/TAKX</code> (<code>Products/</code> e <code>SDK/</code>).
-        Ogni file viene verificato con lo SHA256 pubblicato sul sito.
+    <div class="card"><div id="takxView" class="muted">Caricamento…</div></div>
+    <div class="adminonly">
+      <div class="admintitle">🔧 Gestione download TAKX-CIV (riservata)</div>
+      <div class="card">
+        <div class="muted" style="font-size:.85rem;">
+          Scarica da tak.gov gli installer TAKX (Windows <code>.exe</code>, Linux <code>.sh</code>) e le risorse
+          sviluppatore della versione scelta; ogni file è verificato con lo SHA256 pubblicato sul sito.
+        </div>
+        <button id="takxLoad" style="margin-top:.6rem;">Cerca versioni TAKX</button>
+        <div id="takxVersions" style="margin-top:.6rem;"></div>
+        <div id="takxAssets" style="margin-top:.6rem;"></div>
       </div>
-      <button id="takxLoad" style="margin-top:.6rem;">Cerca versioni TAKX</button>
-      <div id="takxVersions" style="margin-top:.6rem;"></div>
-      <div id="takxAssets" style="margin-top:.6rem;"></div>
-      <div id="takxExistingWrap" class="hidden" style="margin-top:.8rem;">
-        <div class="muted">File già presenti in <code>~/Scaricati/TAKX</code>:</div>
-        <div id="takxExisting" class="flist" style="max-height:260px; overflow:auto;"></div>
-      </div>
-    </div>
     <div class="card hidden" id="takxDlCard">
       <h2>Download</h2>
       <div id="takxCmd" class="muted"></div>
@@ -3209,6 +3263,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <button id="takxStop" class="stop hidden">■ Stop</button>
       <div id="takxFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
       <div id="takxDone" class="muted" style="margin-top:.4rem;"></div>
+    </div>
     </div>
   </div>
 
@@ -3274,20 +3329,6 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <button id="onbRefresh" class="secondary" style="margin-top:.6rem;">Aggiorna</button>
     </div>
     <div id="onboardSections"></div>
-  </div>
-
-  <!-- PAGINA PRODOTTI & PLUGIN -->
-  <div id="pageProd" style="display:none;">
-    <div class="card">
-      <h2>Prodotti &amp; Plugin scaricati</h2>
-      <div class="prodtabs" id="prodTabs"></div>
-      <div class="prodtools">
-        <input id="prodSearch" class="prodsearch" type="text" placeholder="🔎 Cerca file…">
-        <button id="prodRefresh" class="secondary">Aggiorna elenco</button>
-        <button id="prodCleanOld" class="stop hidden">🧹 Elimina versioni vecchie</button>
-      </div>
-      <div id="prodBody" class="muted">—</div>
-    </div>
   </div>
 
   <!-- Modal scelta cartella download -->
@@ -3461,6 +3502,7 @@ $('saveCreds').onclick = async () => {
 // non serve premere i pulsanti di ricerca su ogni scheda.
 function loadAll(){
   loadPackages();
+  if(!canModify()) return;   // ricerca versioni su tak.gov: solo per la gestione (sbloccato)
   loadoutVersions('atak','atak-civ')();
   loadoutVersions('wintak','wintak-civ')();
   takxVersions();
@@ -3763,9 +3805,8 @@ $('file').onchange=(ev)=>{
 
 // ---- Navigazione a schede ----
 function showPage(name){
-  ['Login','Tak','Atak','Wintak','Takx','TakLogin','Onboard','Prod'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
+  ['Login','Tak','Atak','Wintak','Takx','TakLogin','Onboard'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
   document.querySelectorAll('.navbtn').forEach(b=> b.classList.toggle('active', b.dataset.page===name));
-  if(name==='Prod')     loadProducts();
   if(name==='Atak')     loadExisting('atak','atak-civ');
   if(name==='Wintak')   loadExisting('wintak','wintak-civ');
   if(name==='Takx')     loadExisting('takx','takx-civ');
@@ -3776,7 +3817,7 @@ document.querySelectorAll('.navbtn[data-page]').forEach(b=> b.onclick=()=>showPa
 
 // ---- Protezione area riservata ----
 let protect = { isProtected:false, unlocked:true };
-const RESTRICTED_PAGES = ['Login','Tak','Atak','Wintak','TakLogin'];
+const RESTRICTED_PAGES = ['Login','Tak','TakLogin'];   // ATAK/WinTAK/TAKX: vista operatori libera, gestione riservata
 // Le azioni riservate (es. eliminazione) sono permesse solo se sbloccato o sito non protetto.
 function canModify(){ return !(protect.isProtected && !protect.unlocked); }
 async function loadProtect(){
@@ -3799,9 +3840,11 @@ function applyProtect(){
   // se la pagina attiva è ora nascosta, vai su una pagina libera
   if(locked){
     const active=document.querySelector('.navbtn[data-page].active');
-    if(!active || RESTRICTED_PAGES.includes(active.dataset.page)) showPage('Onboard');
+    if(!active || RESTRICTED_PAGES.includes(active.dataset.page)) showPage('Atak');
   }
-  if(prodData) renderProd();   // aggiorna i pulsanti 🗑 nella pagina Prodotti
+  // gestione download visibile solo se sbloccato; viste prodotto ridisegnate (pulsanti 🗑)
+  document.querySelectorAll('.adminonly').forEach(el=> el.style.display = locked ? 'none' : '');
+  PRODS.forEach(p=>{ if(viewData[p.id]) renderView(p.id); });
 }
 function renderProtectCard(){
   const p=protect.isProtected;
@@ -3910,7 +3953,7 @@ async function loadoutDeleteFile(product, rel){
   if(!confirm('Eliminare '+rel+' ?')) return;
   const j = await (await fetch('api/loadout/delete',{method:'POST',headers:{'Content-Type':'application/json'},
                     body:JSON.stringify({product, name:rel})})).json();
-  if(j.ok){ loadProducts(); loadExisting('atak','atak-civ'); loadExisting('wintak','wintak-civ'); loadExisting('takx','takx-civ'); if(takxCur) takxFiles(takxCur); }
+  if(j.ok){ loadProducts(); if(takxCur) takxFiles(takxCur); }
   else msg(j.error||'Errore eliminazione','err');
 }
 // Riempe un elenco con righe "🗑 nome (dimensione)".
@@ -3922,6 +3965,7 @@ function fileListInto(el, product, items){
     const div=document.createElement('div'); div.className='frow';
     const a=document.createElement('a'); a.className='fname'; a.textContent=(it.label||it.rel); a.href=url;
     a.setAttribute('download',''); a.title='Scarica '+it.rel;
+    if(it.sub){ const sp=document.createElement('span'); sp.className='fsub'; sp.textContent=it.sub; a.appendChild(sp); }
     const sz=document.createElement('span'); sz.className='sz'; sz.textContent=fmt(it.size);
     const dlb=document.createElement('button'); dlb.className='iconbtn dl'; dlb.textContent='⬇'; dlb.title='Scarica';
     dlb.onclick=()=>{ const x=document.createElement('a'); x.href=url; x.download=''; document.body.appendChild(x); x.click(); x.remove(); };
@@ -3935,13 +3979,9 @@ function fileListInto(el, product, items){
   });
 }
 async function loadExisting(pfx, product){
-  const j = await (await fetch('api/loadout/list?product='+product)).json();
-  const all=[].concat((j.products||[]).map(f=>({rel:'Products/'+f.name, label:'Products/'+f.name, size:f.size})),
-                      (j.plugins ||[]).map(f=>({rel:'Plugins/'+f.name,  label:'Plugins/'+f.name,  size:f.size})),
-                      (j.sdk     ||[]).map(f=>({rel:'SDK/'+f.name,      label:'SDK/'+f.name,      size:f.size})));
-  if(!all.length){ show(pfx+'ExistingWrap',false); $(pfx+'Existing').className='muted'; $(pfx+'Existing').textContent=''; return; }
-  show(pfx+'ExistingWrap',true);
-  fileListInto($(pfx+'Existing'), product, all);
+  try{ viewData[product] = await (await fetch('api/loadout/list?product='+product)).json(); }
+  catch(e){ viewData[product] = viewData[product] || {}; }
+  renderView(product);
 }
 $('atakLoad').onclick   = loadoutVersions('atak','atak-civ');
 $('wintakLoad').onclick = loadoutVersions('wintak','wintak-civ');
@@ -4009,78 +4049,104 @@ function takxDownload(ver, name){
 $('takxLoad').onclick = takxVersions;
 $('takxStop').onclick = ()=>{ if(takxEs){ takxEs.close(); takxEs=null; } loadoutStop('takx'); };
 
-// ---- Pagina Prodotti & Plugin (ATAK + WinTAK + TAKX) ----
+// ---- Schede prodotto (ATAK + WinTAK + TAKX) ----
+// ---- Schede ATAK-CIV / WinTAK / TAKX: vista operatori (+ gestione se sbloccato) ----
 const PRODS=[ {id:'atak-civ', pfx:'atak', label:'ATAK-CIV'},
               {id:'wintak-civ', pfx:'wintak', label:'WinTAK-CIV'},
               {id:'takx-civ', pfx:'takx', label:'TAKX-CIV'} ];
-let prodData=null, prodFilter='', prodSel=localStorage.getItem('prodSel')||'atak-civ';
-if(!PRODS.some(p=>p.id===prodSel)) prodSel='atak-civ';
-async function loadProducts(){
-  const res = await Promise.all(PRODS.map(p=>fetch('api/loadout/list?product='+p.id).then(r=>r.json()).catch(()=>({}))));
-  prodData={}; PRODS.forEach((p,i)=>prodData[p.id]=res[i]||{}); renderProd();
-}
+const viewData={}, viewSel={}, viewFilter={};
+async function loadProducts(){ await Promise.all(PRODS.map(p=>loadExisting(p.pfx, p.id))); }
 function cmpVer(a,b){ const x=a.split('.').map(Number), y=b.split('.').map(Number);
   for(let i=0;i<3;i++){ if(x[i]!==y[i]) return x[i]-y[i]; } return 0; }
 function prodItems(id){
-  const d=(prodData&&prodData[id])||{};
-  const m=(arr,sub,kind)=>(arr||[]).map(x=>({rel:sub+'/'+x.name, label:x.name, size:x.size, version:x.version||null, kind}));
+  const d=viewData[id]||{};
+  const m=(arr,sub,kind)=>(arr||[]).map(x=>({rel:sub+'/'+x.name, name:x.name, size:x.size, version:x.version||null, kind}));
   return [].concat(m(d.products,'Products','prod'), m(d.plugins,'Plugins','plug'), m(d.sdk,'SDK','sdk'));
 }
 function prodVersions(id){ return [...new Set(prodItems(id).filter(i=>i.version).map(i=>i.version))].sort(cmpVer).reverse(); }
-function renderProd(){
-  if(!prodData) return;
-  const f=prodFilter.trim().toLowerCase();
-  const tabs=$('prodTabs'); tabs.innerHTML='';
-  PRODS.forEach(p=>{
-    const b=document.createElement('button'); b.className='prodtab'+(p.id===prodSel?' active':'');
-    b.textContent=p.label; const c=document.createElement('span'); c.className='cnt'; c.textContent=prodItems(p.id).length; b.appendChild(c);
-    b.onclick=()=>{ prodSel=p.id; localStorage.setItem('prodSel',p.id); renderProd(); };
-    tabs.appendChild(b);
-  });
-  const label=PRODS.find(p=>p.id===prodSel).label;
-  const all=prodItems(prodSel);
-  const items=f ? all.filter(it=>it.label.toLowerCase().includes(f)) : all;
-  const vers=prodVersions(prodSel), latest=vers[0];
-  show('prodCleanOld', canModify() && vers.length>1);
-  $('prodCleanOld').textContent='🧹 Tieni solo la '+(latest||'')+' (elimina le versioni vecchie)';
-  const body=$('prodBody'); body.innerHTML=''; body.className='';
-  if(!all.length){ body.className='muted'; body.textContent='Nessun file scaricato per '+label+'.'; return; }
-  if(!items.length){ body.className='muted'; body.textContent='Nessun file corrisponde alla ricerca.'; return; }
-  const groups=vers.map(v=>({v, items:items.filter(i=>i.version===v)}))
-                   .concat([{v:null, items:items.filter(i=>!i.version)}]).filter(g=>g.items.length);
-  groups.forEach(g=>{
-    const det=document.createElement('details'); det.className='ver'; det.open = !!f || g.v===latest || !g.v && vers.length===0;
-    const sum=document.createElement('summary');
-    const size=g.items.reduce((s,i)=>s+i.size,0);
-    const cnt=k=>g.items.filter(i=>i.kind===k).length;
-    const parts=[];
-    if(cnt('prod')) parts.push(cnt('prod')+(prodSel==='takx-civ' ? ' installer' : cnt('prod')===1?' prodotto':' prodotti'));
-    if(cnt('plug')) parts.push(cnt('plug')+' plugin');
-    if(cnt('sdk'))  parts.push(cnt('sdk')+' SDK');
-    const t=document.createElement('span'); t.className='vtitle'; t.textContent=g.v ? label+' '+g.v : 'Senza versione'; sum.appendChild(t);
-    const bd=document.createElement('span');
-    if(!g.v){ bd.className='vbadge none'; bd.textContent='plugin generici'; }
-    else if(g.v===latest){ bd.className='vbadge'; bd.textContent='più recente'; }
-    else { bd.className='vbadge old'; bd.textContent='vecchia'; }
-    sum.appendChild(bd);
-    const meta=document.createElement('span'); meta.className='vmeta';
-    meta.textContent=parts.concat([fmt(size)]).join(' · '); sum.appendChild(meta);
-    if(g.v && canModify()){
-      const del=document.createElement('button'); del.className='stop vdel'; del.textContent='🗑 Elimina versione';
-      del.title='Elimina tutti i file (prodotti e plugin) della versione '+g.v;
-      del.onclick=(e)=>{ e.preventDefault(); e.stopPropagation(); deleteVersion(prodSel, g.v, false); };
-      sum.appendChild(del);
+// Nome leggibile: "ATAK-Plugin-adsb-direct-7.1-bb38a426-5.8.0-civ-release.apk" -> "adsb-direct 7.1"
+function prettyFile(it){
+  const base=it.name.split('/').pop(), dir=it.name.includes('/') ? it.name.slice(0,it.name.lastIndexOf('/'))+'/' : '';
+  let m;
+  if(it.kind==='prod'){
+    if((m=base.match(/^ATAK-(\d[\d.]*)-[0-9a-f]+-civ(\w*)-release\.apk$/i))) return {t:'ATAK-CIV '+m[1]+(m[2]?' · '+m[2]:''), s:base};
+    if((m=base.match(/^WinTAK-(\d[\d.]*)-civ-.*\.(exe|msi)$/i))) return {t:'WinTAK-CIV '+m[1]+(m[2].toLowerCase()==='msi'?' · pacchetto MSI':' · installer EXE'), s:base};
+    if(/^takx-windows/i.test(base)) return {t:'TAKX per Windows', s:base};
+    if(/^takx-(unix|linux)/i.test(base)) return {t:'TAKX per Linux', s:base};
+    return {t:base, s:dir};
+  }
+  if((m=base.match(/^ATAK-Plugin-(.+?)-(\d[\w.]*?)-[0-9a-f]{6,}-\d+\.\d+\.\d+-civ/i))) return {t:m[1]+'  '+m[2], s:dir+base};
+  if((m=base.match(/^(.+?)-v?(\d+(?:\.\d+)+)[-_.]/))) return {t:m[1]+'  '+m[2], s:dir+base};
+  return {t:base, s:dir};
+}
+function viewList(id, arr, big){
+  const items=arr.map(i=>{ const p=prettyFile(i); return {rel:i.rel, label:p.t, sub:p.s, size:i.size}; })
+                 .sort((a,b)=>a.label.localeCompare(b.label,undefined,{sensitivity:'base'}));
+  const el=document.createElement('div'); fileListInto(el, id, items); if(big) el.classList.add('big'); return el;
+}
+function renderView(id){
+  const p=PRODS.find(x=>x.id===id), box=$(p.pfx+'View'); if(!box) return;
+  const all=prodItems(id), vers=prodVersions(id), latest=vers[0];
+  if(!viewSel[id] || !vers.includes(viewSel[id])) viewSel[id]=latest;
+  const sel=viewSel[id];
+  box.innerHTML=''; box.className='';
+  const head=document.createElement('div'); head.className='vhead';
+  const h=document.createElement('h2'); h.textContent=p.label; head.appendChild(h);
+  if(vers.length>1){
+    const s=document.createElement('select');
+    vers.forEach(v=>{ const o=document.createElement('option'); o.value=v; o.textContent='Versione '+v+(v===latest?' (più recente)':''); s.appendChild(o); });
+    s.value=sel; s.onchange=()=>{ viewSel[id]=s.value; renderView(id); }; head.appendChild(s);
+  }
+  if(sel){ const b=document.createElement('span'); b.className='vbadge'+(sel===latest?'':' old');
+    b.textContent = sel===latest ? (vers.length>1 ? 'più recente' : 'versione '+sel) : 'versione non aggiornata'; head.appendChild(b); }
+  box.appendChild(head);
+  const note=(t,c)=>{ const d=document.createElement('div'); d.className=c||'muted'; d.style.fontSize='.88rem'; d.textContent=t; box.appendChild(d); };
+  if(!all.length){
+    note('Nessun file disponibile al momento.'+(canModify()?' Scaricali da tak.gov con la «Gestione download» qui sotto.':''));
+    return;
+  }
+  const items=all.filter(i=>i.version===sel), others=all.filter(i=>!i.version);
+  const prods=items.filter(i=>i.kind==='prod'), plugs=items.filter(i=>i.kind==='plug'), sdk=items.filter(i=>i.kind==='sdk');
+  if(sel){
+    if(sel!==latest) note('⚠ Questa non è la versione più recente (ultima: '+latest+').','err');
+    if(plugs.length && prods.length+plugs.length>1){   // zip solo se ci sono plugin (TAKX: un installer per piattaforma)
+      const tot=prods.concat(plugs).reduce((s,i)=>s+i.size,0);
+      const a=document.createElement('a'); a.className='bigdl'; a.setAttribute('download','');
+      a.href='api/loadout/zip?product='+encodeURIComponent(id)+'&version='+encodeURIComponent(sel);
+      a.textContent='⬇ Scarica tutto'+(plugs.length?' — prodotto + '+plugs.length+' plugin':'');
+      const sm=document.createElement('small'); sm.textContent='un unico file .zip · '+fmt(tot); a.appendChild(sm);
+      box.appendChild(a);
     }
-    det.appendChild(sum);
-    const vb=document.createElement('div'); vb.className='vbody';
-    const sub=(title, arr)=>{ if(!arr.length) return;
-      const h=document.createElement('h3'); h.className='prodhdr'; h.textContent=title+' ('+arr.length+')'; vb.appendChild(h);
-      const l=document.createElement('div'); vb.appendChild(l); fileListInto(l, prodSel, arr); };
-    sub(prodSel==='takx-civ' ? 'Installer' : 'Prodotti', g.items.filter(i=>i.kind==='prod'));
-    sub('Plugin', g.items.filter(i=>i.kind==='plug'));
-    sub('SDK', g.items.filter(i=>i.kind==='sdk'));
-    det.appendChild(vb); body.appendChild(det);
-  });
+    const sec=(title, arr, big)=>{ if(!arr.length) return null;
+      const hh=document.createElement('h3'); hh.className='prodhdr'; hh.textContent=title+(arr.length>1?' ('+arr.length+')':''); box.appendChild(hh);
+      const l=viewList(id, arr, big); box.appendChild(l); return l; };
+    sec(id==='takx-civ' ? 'Installer' : (prods.length>1 ? 'Prodotti' : 'Prodotto'), prods, true);
+    if(plugs.length){
+      const hh=document.createElement('h3'); hh.className='prodhdr'; hh.textContent='Plugin ('+plugs.length+')'; box.appendChild(hh);
+      let listEl=null;
+      const draw=()=>{ const f=(viewFilter[id]||'').trim().toLowerCase();
+        const arr=f ? plugs.filter(i=>(prettyFile(i).t+' '+i.name).toLowerCase().includes(f)) : plugs;
+        const nl=arr.length ? viewList(id, arr, false) : Object.assign(document.createElement('div'),{className:'muted',textContent:'Nessun plugin corrisponde alla ricerca.'});
+        if(listEl) listEl.replaceWith(nl); else box.appendChild(nl); listEl=nl; };
+      if(plugs.length>8){ const inp=document.createElement('input'); inp.type='text'; inp.className='vsearch'; inp.placeholder='🔎 Cerca plugin…';
+        inp.value=viewFilter[id]||''; inp.oninput=()=>{ viewFilter[id]=inp.value; draw(); }; box.appendChild(inp); }
+      draw();
+    }
+    if(sdk.length){ const d=document.createElement('details'); d.className='more';
+      const su=document.createElement('summary'); su.textContent='Risorse per sviluppatori ('+sdk.length+')'; d.appendChild(su);
+      d.appendChild(viewList(id, sdk, false)); box.appendChild(d); }
+  }
+  if(others.length){ const d=document.createElement('details'); d.className='more';
+    const su=document.createElement('summary'); su.textContent='Altri plugin, senza versione indicata ('+others.length+')'; d.appendChild(su);
+    d.appendChild(viewList(id, others, false)); box.appendChild(d); }
+  if(canModify() && sel){
+    const ad=document.createElement('div'); ad.className='vadmin';
+    const b1=document.createElement('button'); b1.className='stop'; b1.textContent='🗑 Elimina la versione '+sel;
+    b1.title='Elimina tutti i file (prodotti e plugin) della versione '+sel; b1.onclick=()=>deleteVersion(id, sel, false); ad.appendChild(b1);
+    if(vers.length>1){ const b2=document.createElement('button'); b2.className='stop'; b2.textContent='🧹 Tieni solo la '+latest+' (elimina le vecchie)';
+      b2.onclick=()=>deleteVersion(id, null, true); ad.appendChild(b2); }
+    box.appendChild(ad);
+  }
 }
 async function deleteVersion(product, version, keepLatest){
   const p=PRODS.find(x=>x.id===product), vers=prodVersions(product), latest=vers[0];
@@ -4096,11 +4162,9 @@ async function deleteVersion(product, version, keepLatest){
                     body:JSON.stringify(body)})).json();
   if(j.ok) msg('Eliminati '+j.deleted+' file ('+fmt(j.bytes||0)+') di '+p.label+' '+(j.versions||[]).join(', ')+'.','ok');
   else msg(j.error||'Errore durante l\'eliminazione','err');
-  await loadProducts(); loadExisting(p.pfx, product);
+  await loadExisting(p.pfx, product);
 }
-$('prodSearch').oninput = e=>{ prodFilter=e.target.value; renderProd(); };
-$('prodRefresh').onclick = loadProducts;
-$('prodCleanOld').onclick = ()=>deleteVersion(prodSel, null, true);
+loadProducts();
 
 // ---- ATAK Onboarding (sezioni lette dalle sottocartelle) ----
 function escHtml(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }

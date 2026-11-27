@@ -3,6 +3,19 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.3.0] - 2026-11-27
+
+### Modificato
+- Le schede **ATAK-CIV**, **WinTAK** e **TAKX** sono ora la pagina di download per gli operatori,
+  libera anche a sito bloccato: mostrano la versione più recente ospitata sul server con il
+  prodotto e l'elenco dei plugin (nomi leggibili, ricerca), più le altre versioni a scelta.
+- Quando il sito è sbloccato, nella stessa scheda compare la **gestione**: ricerca e download da
+  tak.gov, eliminazione di una versione o di tutte quelle vecchie, eliminazione dei singoli file.
+- Rimossa la scheda «Prodotti & Plugin», sostituita dalle schede prodotto.
+
+### Aggiunto
+- **Scarica tutto**: prodotto + plugin di una versione in un unico file `.zip`.
+
 ## [2.2.1] - 2026-11-27
 
 ### Corretto
