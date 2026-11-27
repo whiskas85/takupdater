@@ -3,6 +3,16 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.2.1] - 2026-11-27
+
+### Corretto
+- L'aggiornamento automatico non usa più sudo: dentro il servizio sudo non può funzionare
+  (`CapabilityBoundingSet` del servizio; sudo-rs andava in errore «could not restore to saved
+  user id»). Ora l'app sostituisce da sé i propri file (atomicamente), poi si chiude e systemd
+  la riavvia. Nessuna password richiesta.
+- Prima della sostituzione la nuova versione viene avviata in prova (`--selftest`); se poi va in
+  errore all'avvio, ripristina automaticamente la versione precedente.
+
 ## [2.2.0] - 2026-11-27
 
 ### Modificato

@@ -109,9 +109,12 @@ Scheda **Accesso → Aggiornamento app** (l'intestazione segnala quando c'è una
 
 1. controlla i tag `vX.Y.Z` del repository GitHub (override con `TAK_UPDATE_REPO=utente/repo`);
 2. **Scarica e installa**: scarica i sorgenti del tag, li compila sul server (`dotnet publish`),
-   sostituisce la cartella dell'app (la precedente resta in `<cartella>.bak`) e riavvia il servizio;
-3. se la nuova versione non parte entro ~15 s, viene ripristinata automaticamente la precedente.
+   prova ad avviare la nuova versione (`--selftest`), salva un backup di quella attuale
+   (`~/.takupdater/update/backup-<versione>`) e sostituisce i file dell'app;
+3. l'app si chiude e systemd (`Restart=always` nel servizio) la riavvia con la nuova versione;
+4. se la nuova versione va in errore all'avvio, ripristina da sola il backup e systemd riavvia
+   la versione precedente.
 
-Funziona sul server Linux con .NET 8 SDK. Servono i permessi di root (servizio avviato come root,
-oppure password sudo richiesta dall'interfaccia). Se l'app non gira come servizio systemd i file
-vengono sostituiti ma il riavvio va fatto a mano. Log: `~/.takupdater/update/apply.log`.
+Non servono root né password: basta che l'utente del servizio (es. `takadmin`) sia proprietario
+della cartella dell'app (`/opt/takupdater`), come avviene pubblicando con `updateApp.sh`.
+Se l'app non gira come servizio systemd i file vengono sostituiti ma il riavvio va fatto a mano.

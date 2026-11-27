@@ -23,6 +23,21 @@ using ZXing;
 //  Nessuna dipendenza nativa: solo runtime .NET + browser.
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Prova di avvio usata dall'aggiornamento automatico: carica il motore e termina.
+if (args.Contains("--selftest"))
+{
+    _ = Engine.AppVersionInfo();
+    Console.WriteLine($"selftest ok {Engine.AppVersion}");
+    return;
+}
+
+// Se una versione appena installata va in errore all'avvio, ripristina la precedente
+// ed esce: systemd (Restart=) riavvia la versione ripristinata.
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    if (Engine.RollbackPendingUpdate(e.ExceptionObject as Exception)) Environment.Exit(75);
+};
+
 if (args.Contains("--reset"))
 {
     Engine.Reset();
@@ -174,6 +189,7 @@ app.MapPost("/api/quit",        () => { Engine.Shutdown(app); return Results.Jso
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {
+    Engine.ConfirmPendingUpdate();
     Engine.PrintAccessInfo(port);
     Engine.OpenBrowser(Engine.AuthEnabled
         ? $"https://localhost:{port}/takupdater/?token={Engine.AccessToken}"
@@ -1306,9 +1322,10 @@ static class Engine
 
     // ── Aggiornamento dell'app da GitHub ──────────────────────────────────────────
     // Le versioni sono i tag "vX.Y.Z" del repository (versione dell'app = <Version> del .csproj).
-    // Installazione (solo Linux): scarica i sorgenti del tag, `dotnet publish`, poi uno script
-    // separato (systemd-run, fuori dal cgroup del servizio) sostituisce la cartella dell'app,
-    // riavvia il servizio e, se la nuova versione non parte, ripristina la precedente.
+    // Installazione (solo Linux, senza root): scarica i sorgenti del tag, `dotnet publish`,
+    // prova di avvio (--selftest), backup, sostituzione atomica dei file nella cartella dell'app
+    // (di proprietà dell'utente del servizio), poi l'app esce e systemd (Restart=) la riavvia.
+    // Se la nuova versione va in errore all'avvio, ripristina il backup ed esce di nuovo.
     public static readonly string AppBuild =
         System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(Engine).Assembly)
             ?.InformationalVersion ?? typeof(Engine).Assembly.GetName().Version?.ToString() ?? "0.0.0";
@@ -1415,6 +1432,16 @@ static class Engine
         if (!OperatingSystem.IsLinux()) return "Installazione automatica disponibile solo sul server Linux (da Windows usa deploy.ps1).";
         if (FindDotnet() is null) return "SDK .NET 8 non trovato sul server (serve per compilare la nuova versione).";
         if (!File.Exists(Path.Combine(InstallDir(), "takupdater.dll"))) return $"Cartella dell'app non riconosciuta: {InstallDir()}";
+        try
+        {
+            var probe = Path.Combine(InstallDir(), ".write-test~");
+            File.WriteAllText(probe, ""); File.Delete(probe);
+        }
+        catch
+        {
+            return $"L'utente «{Environment.UserName}» non può scrivere in {InstallDir()}: sul server esegui "
+                 + $"sudo chown -R {Environment.UserName} {InstallDir()}";
+        }
         return null;
     }
 
@@ -1452,47 +1479,112 @@ static class Engine
         }
     }
 
-    static string Sh(string s) => "'" + s.Replace("'", "'\\''") + "'";
-
-    // Esegue uno script bash (eventualmente come root via sudo) inoltrando l'output in SSE.
-    static async Task<int> RunBashAsync(Func<object, Task> send, string script, bool elevate,
-                                        Dictionary<string, string>? env = null, CancellationToken ct = default)
+    // Esegue un processo inoltrando l'output (stdout+stderr) in SSE; restituisce l'exit code.
+    static async Task<int> RunProcAsync(Func<object, Task> send, string file, IEnumerable<string> args, string? cwd = null,
+                                        Dictionary<string, string>? env = null, TimeSpan? timeout = null, CancellationToken ct = default)
     {
-        var useSudo = elevate && !Environment.IsPrivilegedProcess;
-        var psi = new System.Diagnostics.ProcessStartInfo
+        var psi = new System.Diagnostics.ProcessStartInfo(file)
         {
-            RedirectStandardOutput = true, RedirectStandardError = true,
-            RedirectStandardInput = useSudo, UseShellExecute = false,
+            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
         };
-        var wrapped = $"({script}) 2>&1";
-        if (useSudo) { psi.FileName = "sudo"; foreach (var a in new[] { "-S", "-p", "", "/bin/bash", "-c", wrapped }) psi.ArgumentList.Add(a); }
-        else         { psi.FileName = "/bin/bash"; psi.ArgumentList.Add("-c"); psi.ArgumentList.Add(wrapped); }
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        if (cwd is not null) psi.WorkingDirectory = cwd;
         if (env is not null) foreach (var kv in env) psi.Environment[kv.Key] = kv.Value;
 
         using var proc = System.Diagnostics.Process.Start(psi)!;
-        if (useSudo) { await proc.StandardInput.WriteLineAsync(_sudoPw ?? ""); proc.StandardInput.Close(); }
-        using var reg = ct.Register(() => { try { proc.Kill(true); } catch { } });
-        string? line;
-        while ((line = await proc.StandardOutput.ReadLineAsync()) is not null) await send(new { line });
-        foreach (var l in (await proc.StandardError.ReadToEndAsync()).Replace("\r", "").Split('\n'))
-            if (l.Length > 0) await send(new { line = l });
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (timeout is not null) cts.CancelAfter(timeout.Value);
+        using var reg = cts.Token.Register(() => { try { proc.Kill(true); } catch { } });
+        var gate = new SemaphoreSlim(1, 1);
+        async Task Pump(StreamReader r)
+        {
+            string? line;
+            while ((line = await r.ReadLineAsync()) is not null)
+            {
+                await gate.WaitAsync();
+                try { await send(new { line }); } catch { } finally { gate.Release(); }
+            }
+        }
+        await Task.WhenAll(Pump(proc.StandardOutput), Pump(proc.StandardError));
         await proc.WaitForExitAsync();
-        return proc.ExitCode;
+        return cts.IsCancellationRequested && !ct.IsCancellationRequested ? -1 : proc.ExitCode;
     }
 
+    static string PendingPath => Path.Combine(Path.GetDirectoryName(ConfigPath)!, "update-pending.json");
+    record PendingUpdate(string From, string To, string Backup, string Dir, DateTime Utc);
+
+    // Copia i file di `src` in `dst` sostituendoli con un rename atomico (nuovo inode):
+    // il processo in esecuzione continua a usare i vecchi file finché non si riavvia.
+    static int ReplaceFiles(string src, string dst)
+    {
+        var n = 0;
+        foreach (var f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(dst, Path.GetRelativePath(src, f));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            var tmp = target + ".upd~";
+            File.Copy(f, tmp, true);
+            File.Move(tmp, target, true);
+            n++;
+        }
+        return n;
+    }
+
+    // All'avvio: se l'ultimo aggiornamento è partito correttamente, conferma e pulisce.
+    public static void ConfirmPendingUpdate()
+    {
+        try
+        {
+            if (!File.Exists(PendingPath)) return;
+            var pu = JsonSerializer.Deserialize<PendingUpdate>(File.ReadAllText(PendingPath));
+            File.Delete(PendingPath);
+            if (pu is not null) Console.WriteLine($"[✓] Aggiornamento {pu.From} → {pu.To} completato (backup in {pu.Backup}).");
+        }
+        catch { }
+    }
+
+    // Se la nuova versione va in errore all'avvio, ripristina i file della precedente.
+    // Restituisce true se ha ripristinato (il chiamante esce: systemd riavvia la vecchia versione).
+    public static bool RollbackPendingUpdate(Exception? ex)
+    {
+        try
+        {
+            if (!File.Exists(PendingPath)) return false;
+            var pu = JsonSerializer.Deserialize<PendingUpdate>(File.ReadAllText(PendingPath));
+            File.Delete(PendingPath);   // un solo tentativo: niente cicli
+            if (pu is null || !Directory.Exists(pu.Backup)) return false;
+            Console.Error.WriteLine($"[!] La versione {pu.To} non parte ({ex?.Message}): ripristino la {pu.From}.");
+            ReplaceFiles(pu.Backup, pu.Dir);
+            return true;
+        }
+        catch (Exception e2) { Console.Error.WriteLine("[!] Ripristino fallito: " + e2.Message); return false; }
+    }
+
+    // Politica di riavvio dell'unità systemd ("always", "on-failure", "no", …).
+    static string? SystemdRestartPolicy(string unit)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("systemctl") { RedirectStandardOutput = true, UseShellExecute = false };
+            foreach (var a in new[] { "show", unit, "-p", "Restart", "--value" }) psi.ArgumentList.Add(a);
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            var v = p.StandardOutput.ReadToEnd().Trim();
+            p.WaitForExit(5000);
+            return v.Length > 0 ? v : null;
+        }
+        catch { return null; }
+    }
+
+    // Aggiornamento senza root: l'utente del servizio è proprietario della cartella dell'app,
+    // quindi sostituisce i file da sé e poi esce; systemd (Restart=) riavvia la nuova versione.
     public static async Task UpdateInstallSseAsync(HttpContext ctx)
     {
         var send = BeginSse(ctx);
         var blocker = InstallBlocker();
         if (blocker is not null) { await send(new { error = blocker }); return; }
-        if (!Environment.IsPrivilegedProcess && _sudoPw is null)
-        {
-            await send(new { error = "Servono i permessi di root: inserisci la password sudo (scheda TAK Server) oppure avvia l'app come root." });
-            return;
-        }
         if (Interlocked.Exchange(ref _updating, 1) == 1) { await send(new { error = "Aggiornamento già in corso." }); return; }
 
-        var handedOff = false;   // true quando lo script di sostituzione è partito (il flag resta attivo)
+        var exiting = false;
         var ct = ctx.RequestAborted;
         try
         {
@@ -1512,10 +1604,10 @@ static class Engine
             {
                 if (!resp.IsSuccessStatusCode) { await send(new { error = $"Download sorgenti fallito: HTTP {(int)resp.StatusCode}" }); return; }
                 var total = resp.Content.Headers.ContentLength ?? -1L;
-                await using var s  = await resp.Content.ReadAsStreamAsync(ct);
+                await using var st = await resp.Content.ReadAsStreamAsync(ct);
                 await using var fs = File.Create(zip);
                 var buf = new byte[65536]; long done = 0, last = 0; int r;
-                while ((r = await s.ReadAsync(buf, ct)) > 0)
+                while ((r = await st.ReadAsync(buf, ct)) > 0)
                 {
                     await fs.WriteAsync(buf.AsMemory(0, r), ct); done += r;
                     if (done - last > 131072) { last = done; await send(new { dl = true, done, total }); }
@@ -1528,16 +1620,16 @@ static class Engine
             ZipFile.ExtractToDirectory(zip, src);
             var csproj = Directory.EnumerateFiles(src, "*.csproj", SearchOption.AllDirectories).FirstOrDefault();
             if (csproj is null) { await send(new { error = "Progetto .csproj non trovato nei sorgenti scaricati." }); return; }
-            var projDir = Path.GetDirectoryName(csproj)!;
 
             // 3) Compilazione (dotnet publish), come fa updateApp.sh
             var pub = Path.Combine(work, "publish");
             var dotnet = FindDotnet()!;
             await send(new { phase = "build", line = $"Compilo con {dotnet} publish -c Release…" });
             var env = new Dictionary<string, string> { ["DOTNET_NOLOGO"] = "1", ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1" };
-            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HOME")))   // servizi systemd senza HOME
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HOME")))
                 env["HOME"] = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            var rc = await RunBashAsync(send, $"cd {Sh(projDir)} && {Sh(dotnet)} publish -c Release -o {Sh(pub)} --nologo", false, env, ct);
+            var rc = await RunProcAsync(send, dotnet, new[] { "publish", csproj, "-c", "Release", "-o", pub, "--nologo" },
+                                        Path.GetDirectoryName(csproj), env, TimeSpan.FromMinutes(10), ct);
             var newDll = Path.Combine(pub, "takupdater.dll");
             if (rc != 0 || !File.Exists(newDll)) { await send(new { error = $"Compilazione fallita (exit {rc})." }); return; }
             var built = System.Reflection.AssemblyName.GetAssemblyName(newDll).Version;
@@ -1545,59 +1637,51 @@ static class Engine
             if (builtVer != info.Version)
                 await send(new { line = $"⚠ Il tag {info.Tag} contiene la versione {builtVer} (csproj non aggiornato?)." });
 
-            // 4) Script di sostituzione + riavvio (con ripristino automatico se non riparte)
-            var dst  = InstallDir();
-            var unit = SystemdUnit();
-            var log  = Path.Combine(work, "apply.log");
-            var script = Path.Combine(work, "apply.sh");
-            File.WriteAllText(script, $$"""
-                #!/bin/bash
-                # Generato da TAK Updater: sostituisce l'app con la nuova versione e la riavvia.
-                set -u
-                SRC={{Sh(pub)}}; DST={{Sh(dst)}}; SVC={{Sh(unit ?? "")}}
-                NEW="$DST.new"; BAK="$DST.bak"
-                exec >>{{Sh(log)}} 2>&1
-                echo "[$(date -Is)] Aggiornamento a {{builtVer}} in $DST"
-                [ -n "$SVC" ] && sleep 2
-                [ -f "$DST/takupdater.dll" ] && [ -f "$SRC/takupdater.dll" ] || { echo "Percorsi non validi"; exit 1; }
-                rm -rf "$NEW" && cp -a "$DST" "$NEW" && cp -a "$SRC/." "$NEW/" && chown -R --reference="$DST" "$NEW" \
-                  || { echo "Copia fallita"; rm -rf "$NEW"; exit 1; }
-                rm -rf "$BAK" && mv "$DST" "$BAK" && mv "$NEW" "$DST" \
-                  || { echo "Sostituzione fallita"; [ -d "$DST" ] || mv "$BAK" "$DST"; exit 1; }
-                echo "File sostituiti (versione precedente in $BAK)."
-                if [ -n "$SVC" ]; then
-                  systemctl restart "$SVC"
-                  sleep 15
-                  if ! systemctl is-active --quiet "$SVC"; then
-                    echo "La nuova versione non parte: ripristino la precedente."
-                    rm -rf "$DST" && mv "$BAK" "$DST" && systemctl restart "$SVC"
-                    exit 1
-                  fi
-                  echo "Servizio $SVC riavviato."
-                fi
-                echo "OK"
-                """.Replace("\r", ""));
-
-            if (unit is not null)
+            // 4) Prova di avvio della nuova versione (runtime .NET presente, nessun errore all'avvio)
+            await send(new { phase = "apply", line = "Verifico che la nuova versione si avvii (--selftest)…" });
+            var outLines = new List<string>();
+            rc = await RunProcAsync(o => { if (o.GetType().GetProperty("line")?.GetValue(o) is string l) outLines.Add(l); return send(o); },
+                                    dotnet, new[] { newDll, "--selftest" }, pub, null, TimeSpan.FromMinutes(1), ct);
+            if (rc != 0 || !outLines.Any(l => l.Contains("selftest ok " + builtVer)))
             {
-                await send(new { phase = "apply", line = $"Avvio la sostituzione e il riavvio di «{unit}» (log: {log})…" });
-                rc = await RunBashAsync(send,
-                    $"systemd-run --unit=takupdater-update-$(date +%s) --collect --quiet /bin/bash {Sh(script)}", true);
-                if (rc != 0) { await send(new { error = $"Avvio dello script di aggiornamento fallito (exit {rc})." }); return; }
-                handedOff = true;
-                await send(new { finished = true, restarting = true, version = builtVer, log });
+                await send(new { error = $"La nuova versione non si avvia (selftest exit {rc}): aggiornamento annullato, nulla è stato modificato." });
+                return;
+            }
+
+            // 5) Backup della versione attuale e sostituzione dei file
+            var dst = InstallDir();
+            var backup = Path.Combine(work, "backup-" + AppVersion);
+            await send(new { line = $"Backup della versione {AppVersion} in {backup}" });
+            ReplaceFiles(dst, backup);
+            File.WriteAllText(PendingPath, JsonSerializer.Serialize(new PendingUpdate(AppVersion, builtVer, backup, dst, DateTime.UtcNow)));
+            int n;
+            try { n = ReplaceFiles(pub, dst); }
+            catch (Exception ex)
+            {
+                try { ReplaceFiles(backup, dst); File.Delete(PendingPath); } catch { }
+                await send(new { error = $"Sostituzione dei file fallita ({ex.Message}): ripristinata la versione {AppVersion}." });
+                return;
+            }
+            await send(new { line = $"Sostituiti {n} file in {dst}." });
+
+            // 6) Riavvio: l'app esce e systemd la riavvia con la nuova versione
+            var unit = SystemdUnit();
+            var policy = unit is null ? null : SystemdRestartPolicy(unit);
+            if (unit is not null && policy is not null && policy != "no")
+            {
+                await send(new { line = $"Riavvio: l'app si chiude e systemd («{unit}», Restart={policy}) la riavvia con la {builtVer}." });
+                await send(new { finished = true, restarting = true, version = builtVer, log = backup });
+                exiting = true;
+                _ = Task.Run(async () => { await Task.Delay(1500); Environment.Exit(75); });
             }
             else
             {
-                await send(new { phase = "apply", line = "App non avviata come servizio: sostituisco i file (riavvio manuale)." });
-                rc = await RunBashAsync(send, $"/bin/bash {Sh(script)}; s=$?; cat {Sh(log)}; exit $s", true);
-                if (rc != 0) { await send(new { error = $"Sostituzione fallita (exit {rc}), vedi {log}." }); return; }
-                await send(new { finished = true, restarting = false, version = builtVer, log });
+                await send(new { finished = true, restarting = false, version = builtVer, log = backup });
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { try { await send(new { error = ex.Message }); } catch { } }
-        finally { if (!handedOff) Interlocked.Exchange(ref _updating, 0); }
+        finally { if (!exiting) Interlocked.Exchange(ref _updating, 0); }
     }
 
     // Elimina un file estratto in ~/Scaricati/<PRODOTTO> (es. "Plugins/...apk").
@@ -4235,7 +4319,7 @@ function waitRestart(ver){
       if(j.version===ver){ $('updPhase').textContent='✓ Versione '+ver+' attiva. Ricarico la pagina…'; setTimeout(()=>location.reload(),1200); return; }
     }catch(e){ /* servizio in riavvio */ }
     if(Date.now()-t0>240000){
-      $('updPhase').textContent='La nuova versione non risponde: se non è partita è stata ripristinata la precedente (vedi '+(updInfo&&updInfo.log||'apply.log')+').';
+      $('updPhase').textContent='La nuova versione non risponde ancora: ricarica la pagina tra poco. Se non fosse partita, l\'app ripristina da sola la versione precedente.';
       $('updPhase').className='err'; show('updInstall',true); return;
     }
     setTimeout(tick,3000);
@@ -4247,7 +4331,6 @@ $('appVer').onclick=(e)=>{ e.preventDefault(); showPage('Login'); $('updCard').s
 $('updInstall').onclick=async ()=>{
   if(!updInfo || !updInfo.available) return;
   if(!confirm('Scaricare e installare la versione '+updInfo.latest+'?\nL\'app verrà compilata e riavviata (circa 1-2 minuti).')) return;
-  if(!(await ensureSudo())) return;
   show('updInstall',false); show('updLogWrap',true); $('updLog').innerHTML='';
   $('updPhase').className='muted'; $('updPhase').textContent='Avvio…';
   if(updEs){ updEs.close(); }
@@ -4255,7 +4338,7 @@ $('updInstall').onclick=async ()=>{
   es.onmessage=(e)=>{
     const d=JSON.parse(e.data);
     if(d.error){ $('updPhase').textContent='Errore: '+d.error; $('updPhase').className='err'; es.close(); updEs=null;
-      if(/sudo|root/i.test(d.error)) sudoSet=false; show('updInstall',true); return; }
+      show('updInstall',true); return; }
     if(d.finished){ finished=true; es.close(); updEs=null; updInfo.log=d.log;
       if(d.restarting){ $('updPhase').textContent='Installazione avviata: riavvio dell\'app in corso…'; waitRestart(d.version); }
       else { $('updPhase').textContent='✓ Versione '+d.version+' installata. Riavvia l\'app per usarla.'; $('updPhase').className='ok'; }
