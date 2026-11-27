@@ -64,6 +64,7 @@ app.Use(async (ctx, next) =>
         if (p == "/" || p.Length == 0)
         {
             ctx.Response.ContentType = "text/html; charset=utf-8";
+            ctx.Response.Headers.CacheControl = "no-store";
             await ctx.Response.WriteAsync(Engine.HubHtml());
         }
         else ctx.Response.StatusCode = 404;
@@ -119,7 +120,7 @@ app.MapGet ("/logo.png",        () => Engine.ServeLogo());
 app.MapGet ("/login",           () => Results.Content(Engine.LoginHtml(), "text/html; charset=utf-8"));
 app.MapPost("/api/auth",        (HttpContext ctx, AuthDto dto) => Engine.Authenticate(ctx, dto));
 app.MapPost("/api/access",      (AuthDto dto) => Engine.SetAccessPassword(dto));
-app.MapGet ("/",                () => Results.Content(Engine.IndexHtml(), "text/html; charset=utf-8"));
+app.MapGet ("/",                (HttpContext c) => { c.Response.Headers.CacheControl = "no-store"; return Results.Content(Engine.IndexHtml(), "text/html; charset=utf-8"); });
 app.MapGet ("/api/state",       () => Results.Json(Engine.GetState()));
 app.MapPost("/api/credentials", (CredsDto dto) => Engine.SaveCredentials(dto));
 app.MapPost("/api/seed",        (TextDto dto)  => Engine.SaveSeed(dto));

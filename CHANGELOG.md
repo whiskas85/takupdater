@@ -3,6 +3,13 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.1.2] - 2026-11-27
+
+### Modificato
+- Le pagine dell'app sono servite con `Cache-Control: no-store`: il browser mostra
+  sempre la versione installata (niente pagine vecchie in cache dopo un aggiornamento).
+- Release di prova dell'aggiornamento automatico da GitHub.
+
 ## [2.1.1] - 2026-11-27
 
 ### Corretto
