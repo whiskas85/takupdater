@@ -158,6 +158,8 @@ app.MapMethods("/atak/{ver}/product.infz", getHead, (string ver) => Engine.RepoI
 app.MapMethods("/atak/{ver}/product.inf",  getHead, (string ver) => Engine.RepoInfAsync(ver));
 app.MapMethods("/atak/{ver}/apk/{file}",   getHead, (string ver, string file) => Engine.RepoApkAsync(ver, file));
 app.MapGet ("/api/atakrepo",        (string? version) => Engine.RepoSummaryAsync(version));
+app.MapGet ("/api/atakrepo/config.zip", (HttpContext c, string? version) => Engine.RepoConfigPackageAsync(c, version));
+app.MapPost("/api/tak/publish",    (HttpContext c, PublishDto dto) => Engine.TakPublishAsync(c, dto));
 app.MapGet ("/api/atakrepo/icon",   (string version, string pkg) => Engine.RepoIconAsync(version, pkg));
 app.MapGet ("/api/ca.crt",          () => Engine.CaCertPem());
 app.MapGet ("/api/ca-truststore.p12", () => Engine.CaTruststore());
@@ -3292,6 +3294,13 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
         </div>
         <button id="mapsSync" style="margin-top:.6rem;">🔄 Aggiorna dall'ultima release</button>
         <span id="mapsSyncState" class="muted" style="font-size:.85rem; margin-left:.4rem;"></span>
+        <div style="margin-top:.6rem;">
+          <button id="mapsPublish" class="secondary">📤 Pubblica le mappe sul TAK Server</button>
+          <span id="mapsPubState" class="muted" style="font-size:.85rem; margin-left:.4rem;"></span>
+        </div>
+        <div class="muted" style="font-size:.8rem; margin-top:.3rem;">
+          Il pacchetto con tutte le mappe compare in ATAK tra i data package del TAK Server: niente problemi di certificato.
+        </div>
       </div>
     </div>
   </div>
@@ -4204,18 +4213,35 @@ async function renderRepoBox(box, sel){
   const rb=document.createElement('div'); rb.className='rb'; det.appendChild(rb);
   box.appendChild(det);
   const url=APPBASE+'atak/'+sel;
+  const cfgRel='api/atakrepo/config.zip?version='+encodeURIComponent(sel);
+  const cfgTak=takImport(APPBASE+cfgRel);
   rb.innerHTML='<div>ATAK può leggere questo server come <b>Update Server</b>: vede i plugin della versione '
     +escHtml(sel)+', li installa e segnala gli aggiornamenti.</div>'
-    +'<div class="urlrow"><code id="repoUrl_'+sel.replace(/\./g,'_')+'"></code><button class="secondary">Copia</button></div>'
+    +'<h3 class="prodhdr">⚙️ Configurazione automatica (consigliata)</h3>'
+    +'<div>Un file che, aperto con ATAK, <b>attiva l\'Update Server, imposta l\'indirizzo e importa il certificato</b> in un colpo solo.</div>'
+    +'<a class="bigdl cfgdl" download>⬇ Scarica la configurazione per ATAK<small>data package .zip · da aprire con ATAK (Importa → file)</small></a>'
+    +'<div class="qrwrap"><img alt="QR"><div class="muted" style="font-size:.84rem; max-width:420px;">'
+    +'Dal telefono: <a class="cfgtak">tocca qui per importarla in ATAK</a>.<br>Da PC: inquadra il QR con il telefono.<br>'
+    +'Se l\'import diretto non parte, scarica il file e aprilo con ATAK.</div></div>'
+    +'<div class="vadmin adminpub hidden"><button class="secondary pubcfg">📤 Pubblica la configurazione sul TAK Server</button>'
+    +'<span class="muted pubst" style="font-size:.82rem;"></span></div>'
+    +'<details class="more"><summary>Configurazione manuale</summary>'
+    +'<div class="urlrow"><code></code><button class="secondary">Copia</button></div>'
     +'<ol>'
     +'<li>Scarica sul telefono il <a href="api/ca-truststore.p12" download>certificato del server per ATAK</a> (.p12).</li>'
     +'<li>In ATAK apri le <b>Impostazioni</b> e cerca <b>«Update Server»</b> (sezione gestione app/plugin).</li>'
     +'<li>In <b>«Update Server CA»</b> seleziona il file scaricato; password <code>atakatak</code>.</li>'
     +'<li>Attiva l\'Update Server e inserisci l\'indirizzo qui sopra.</li>'
-    +'<li>Dal gestore dei plugin aggiorna l\'elenco: compaiono i plugin del server, pronti da installare.</li>'
-    +'</ol><div class="muted" id="repoSum" style="font-size:.82rem;">Lettura del repository…</div>';
-  rb.querySelector('code').textContent=url;
+    +'</ol></details>'
+    +'<div class="muted" style="font-size:.82rem; margin-top:.5rem;">Poi, dal gestore dei plugin di ATAK, aggiorna l\'elenco: compaiono i plugin del server, pronti da installare.</div>'
+    +'<div class="muted" id="repoSum" style="font-size:.82rem; margin-top:.5rem;">Lettura del repository…</div>';
+  rb.querySelector('a.cfgdl').href=cfgRel;
+  rb.querySelector('a.cfgtak').href=cfgTak;
+  rb.querySelector('.qrwrap img').src='api/qr?text='+encodeURIComponent(cfgTak);
+  rb.querySelector('.urlrow code').textContent=url;
   rb.querySelector('.urlrow button').onclick=(e)=>copyText(url, e.target);
+  if(canModify()) rb.querySelector('.adminpub').classList.remove('hidden');
+  rb.querySelector('.pubcfg').onclick=()=>publishToTak({what:'config', version:sel}, rb.querySelector('.pubst'));
   det.ontoggle=async ()=>{
     if(!det.open || det.dataset.loaded) return; det.dataset.loaded='1';
     const sum=rb.querySelector('#repoSum');
@@ -4235,6 +4261,15 @@ async function renderRepoBox(box, sel){
     });
     sum.appendChild(list);
   };
+}
+
+async function publishToTak(body, stateEl){
+  if(!confirm('Pubblicare il data package sul TAK Server?\nGli utenti del server lo troveranno tra i data package in ATAK.')) return;
+  stateEl.textContent='Pubblicazione sul TAK Server…'; stateEl.className='muted pubst';
+  let j; try{ j=await (await fetch('api/tak/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json(); }
+  catch(e){ j={ok:false,error:'richiesta non riuscita'}; }
+  stateEl.textContent = j.ok ? '✓ '+j.message : 'Errore: '+(j.error||'pubblicazione non riuscita');
+  stateEl.className = (j.ok?'ok':'err')+' pubst';
 }
 
 // ---- Mappe (ATAK-Maps) ----
@@ -4304,6 +4339,7 @@ function renderMaps(){
     +(mapsData.updated?' · aggiornate il '+new Date(mapsData.updated).toLocaleDateString():'');
   box.appendChild(src);
 }
+$('mapsPublish').onclick=()=>publishToTak({what:'maps'}, $('mapsPubState'));
 $('mapsSync').onclick=async ()=>{
   $('mapsSyncState').textContent='Scaricamento da GitHub…'; $('mapsSyncState').className='muted';
   const j=await (await fetch('api/maps/sync',{method:'POST'})).json();

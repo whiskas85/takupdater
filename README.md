@@ -123,7 +123,14 @@ Se l'app non gira come servizio systemd i file vengono sostituiti ma il riavvio 
 
 Il TAK Updater pubblica gli APK di ATAK ospitati (scheda ATAK-CIV) come repository leggibile
 da ATAK, uno per versione: `https://<server>/takupdater/atak/<X.Y.Z>` (o `.../atak/latest`).
-ATAK scarica `product.infz` (indice + icone) e poi gli APK. In ATAK:
+ATAK scarica `product.infz` (indice + icone) e poi gli APK.
+
+**Configurazione automatica (consigliata):** dalla scheda ATAK-CIV scarica il data package di
+configurazione (`/takupdater/api/atakrepo/config.zip?version=X.Y.Z`) e aprilo con ATAK: attiva
+l'Update Server, imposta l'indirizzo e importa il certificato. Da sbloccati si può anche
+pubblicarlo sul TAK Server, insieme al pacchetto delle mappe.
+
+Configurazione manuale, in ATAK:
 
 1. App Mgmt → **Update Server CA**: importa `https://<server>/takupdater/api/ca-truststore.p12`
    (password `atakatak`) — serve una volta, ATAK accetta l'Update Server solo in HTTPS;

@@ -3,6 +3,17 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.5.0] - 2026-11-28
+
+### Aggiunto
+- **Configurazione automatica dell'Update Server**: data package scaricabile (scheda ATAK-CIV)
+  che, aperto con ATAK, attiva l'Update Server, ne imposta l'indirizzo e importa il certificato
+  del TAK Updater in un colpo solo. Anche via link `tak://` e QR code.
+- **Pubblicazione sul TAK Server** (area riservata): la configurazione dell'Update Server e il
+  pacchetto con tutte le mappe vengono caricati come data package sul TAK Server
+  (`/Marti/sync/missionupload`), così gli operatori li trovano in ATAK tra i data package del
+  server. Una ripubblicazione sostituisce la precedente.
+
 ## [2.4.0] - 2026-11-28
 
 ### Aggiunto

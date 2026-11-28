@@ -114,10 +114,13 @@ static partial class Engine
     }
 
     // Data package ATAK con tutte le mappe (UID fisso: reimportandolo sostituisce il precedente).
-    public static IResult MapsPackage()
+    public static IResult MapsPackage() =>
+        BuildMapsPackage() is { } data ? Results.File(data, "application/zip", "Mappe-ATAK.zip") : Results.NotFound();
+
+    static byte[]? BuildMapsPackage()
     {
         var maps = MapList();
-        if (maps.Count == 0) return Results.NotFound();
+        if (maps.Count == 0) return null;
         using var ms = new MemoryStream();
         using (var za = new ZipArchive(ms, ZipArchiveMode.Create, true))
         {
@@ -139,7 +142,7 @@ static partial class Engine
                 fs.CopyTo(s);
             }
         }
-        return Results.File(ms.ToArray(), "application/zip", "Mappe-ATAK.zip");
+        return ms.ToArray();
     }
 
     // QR code (PNG) di un testo, es. il link tak:// di import.
