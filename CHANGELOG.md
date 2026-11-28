@@ -3,6 +3,24 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.4.0] - 2026-11-28
+
+### Aggiunto
+- **Update Server per ATAK**: il TAK Updater pubblica i plugin e le app ATAK ospitate come
+  repository che ATAK legge da App Mgmt → «Update Server», uno per versione:
+  `https://<server>/takupdater/atak/<X.Y.Z>` (o `/atak/latest`). ATAK mostra i plugin, li
+  installa e segnala gli aggiornamenti. Nome, package, versione, plugin-api, SDK minimo e icona
+  sono letti direttamente dagli APK (nessuno strumento esterno), con SHA256 e cache.
+- Scheda **Mappe**: le sorgenti mappa di github.com/joshuafuller/ATAK-Maps (MIT), aggiornabili
+  dall'ultima release (riservato). Gli operatori aggiungono ad ATAK una mappa o tutte insieme
+  (data package) con un tocco (link `tak://`) o col QR code, oppure scaricano il pacchetto .zip.
+- **CA del TAK Updater**: il certificato HTTPS ora è firmato da una CA privata persistente
+  (`~/.takupdater/ca.pfx`) invece di essere rigenerato a ogni avvio. Download pubblici della CA:
+  truststore per ATAK (`/api/ca-truststore.p12`, password `atakatak`) e `.crt` per telefoni/PC.
+
+### Nota
+- Dopo l'aggiornamento il browser mostra una volta un nuovo avviso sul certificato (nuova CA).
+
 ## [2.3.0] - 2026-11-27
 
 ### Modificato

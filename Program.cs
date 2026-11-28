@@ -152,6 +152,20 @@ app.MapGet ("/api/loadout/download",(HttpContext c, string product, string versi
 app.MapGet ("/api/loadout/list",    (string product) => Results.Json(Engine.LoadoutList(product)));
 app.MapPost("/api/loadout/delete",  (LoadoutDelDto dto) => Engine.LoadoutDelete(dto));
 app.MapPost("/api/loadout/delete-version", (LoadoutVerDelDto dto) => Engine.LoadoutDeleteVersion(dto));
+// Repository plugin per ATAK (Update Server) e mappe: pubblici, letti da ATAK.
+string[] getHead = { "GET", "HEAD" };
+app.MapMethods("/atak/{ver}/product.infz", getHead, (string ver) => Engine.RepoInfzAsync(ver));
+app.MapMethods("/atak/{ver}/product.inf",  getHead, (string ver) => Engine.RepoInfAsync(ver));
+app.MapMethods("/atak/{ver}/apk/{file}",   getHead, (string ver, string file) => Engine.RepoApkAsync(ver, file));
+app.MapGet ("/api/atakrepo",        (string? version) => Engine.RepoSummaryAsync(version));
+app.MapGet ("/api/atakrepo/icon",   (string version, string pkg) => Engine.RepoIconAsync(version, pkg));
+app.MapGet ("/api/ca.crt",          () => Engine.CaCertPem());
+app.MapGet ("/api/ca-truststore.p12", () => Engine.CaTruststore());
+app.MapGet ("/api/maps",            () => Results.Json(Engine.MapsInfo()));
+app.MapPost("/api/maps/sync",       () => Engine.MapsSyncAsync());
+app.MapGet ("/maps/src/{**rel}",    (string rel) => Engine.MapsSource(rel));
+app.MapGet ("/maps/pack.zip",       () => Engine.MapsPackage());
+app.MapGet ("/api/qr",              (string? text) => Engine.QrPng(text));
 app.MapGet ("/api/loadout/zip",     (HttpContext c, string? product, string? version) => Engine.LoadoutZipAsync(c, product, version));
 app.MapGet ("/api/loadout/file",    (string product, string name) => Engine.ServeLoadoutFile(product, name));
 app.MapGet ("/api/version",         () => Results.Json(Engine.AppVersionInfo()));
@@ -203,7 +217,7 @@ app.Run();
 // =============================================================================
 //  MOTORE — logica TAK.gov + endpoint
 // =============================================================================
-static class Engine
+static partial class Engine
 {
     const string BASE_URL    = "https://tak.gov";
     const string PRODUCT_URL = BASE_URL + "/products/tak-server";
@@ -2239,7 +2253,7 @@ static class Engine
     {
         "/api/credentials", "/api/seed", "/api/login", "/api/otp", "/api/installed",
         "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
-        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/update/install", "/api/install", "/api/restart",
+        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/install", "/api/restart",
         "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
         "/api/tak", "/api/quit",
     };
@@ -2655,25 +2669,7 @@ static class Engine
             try { var l = new TcpListener(System.Net.IPAddress.Any, port); l.Start(); l.Stop(); break; }
             catch { }
         }
-        return (port, BuildSelfSignedCert());
-    }
-
-    static X509Certificate2 BuildSelfSignedCert()
-    {
-        using var rsa = RSA.Create(2048);
-        var req = new CertificateRequest("CN=takupdater", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        var san = new SubjectAlternativeNameBuilder();
-        san.AddDnsName("localhost");
-        try { san.AddDnsName(Environment.MachineName); } catch { }
-        san.AddIpAddress(System.Net.IPAddress.Loopback);
-        foreach (var ip in LocalIPv4()) san.AddIpAddress(ip);
-        req.CertificateExtensions.Add(san.Build());
-        req.CertificateExtensions.Add(
-            new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
-
-        var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
-        // Export/reimport in PFX: serve a Kestrel per usare la chiave privata effimera.
-        return new X509Certificate2(cert.Export(X509ContentType.Pfx), (string?)null, X509KeyStorageFlags.Exportable);
+        return (port, BuildServerCert());   // firmato dalla CA persistente (Certs.cs)
     }
 
     static List<System.Net.IPAddress> LocalIPv4()
@@ -2706,7 +2702,7 @@ static class Engine
         foreach (var ip in LocalIPv4())
             Console.WriteLine($"    LAN    : https://{ip}:{port}{q}");
         Console.ResetColor();
-        Console.WriteLine("    Certificato autofirmato: il browser mostrerà un avviso da accettare una volta.");
+        Console.WriteLine("    Certificato firmato dalla CA del TAK Updater: per evitare l'avviso installa la CA (…/takupdater/api/ca.crt).");
         Console.WriteLine("    Ctrl+C per uscire.");
     }
 
@@ -2946,6 +2942,21 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   details.more { margin-top:.8rem; }
   details.more > summary { cursor:pointer; color:#9aa6b2; font-size:.88rem; }
   .adminonly { border-top:1px dashed #3a4656; margin-top:1rem; padding-top:.6rem; }
+  .repobox { margin-top:1rem; border:1px solid #2a3441; border-radius:10px; background:#141a22; }
+  .repobox > summary { cursor:pointer; padding:.6rem .8rem; font-weight:700; color:#cfe2ff; }
+  .repobox > .rb { padding:0 .8rem .8rem; font-size:.86rem; }
+  .repobox ol { margin:.3rem 0 .5rem 1.1rem; padding:0; }
+  .repobox li { margin:.25rem 0; }
+  .urlrow { display:flex; gap:.4rem; align-items:center; flex-wrap:wrap; margin:.3rem 0; }
+  .urlrow code { background:#0f1419; border:1px solid #2a3441; border-radius:6px; padding:.3rem .5rem; word-break:break-all; }
+  .urlrow button { margin:0; padding:.25rem .6rem; font-size:.8rem; }
+  .ritem { display:flex; align-items:center; gap:.5rem; padding:.25rem .3rem; border-bottom:1px solid #1c2530; font-size:.84rem; }
+  .ritem img { width:24px; height:24px; border-radius:5px; background:#0f1419; }
+  .ritem .rl { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .ritem .rt { color:#9aa6b2; font-size:.75rem; }
+  .qrwrap { display:flex; gap:1rem; align-items:center; flex-wrap:wrap; margin:.3rem 0 .6rem; }
+  .qrwrap img { width:150px; height:150px; background:#fff; border-radius:8px; padding:4px; }
+  .tagkey { font-size:.68rem; padding:.05rem .4rem; border-radius:999px; background:#2a2212; color:#e3a008; margin-left:.3rem; }
   .admintitle { color:#e3a008; font-weight:700; font-size:.9rem; margin:.2rem 0 .5rem; }
   .vadmin { display:flex; gap:.4rem; flex-wrap:wrap; margin-top:.9rem; padding-top:.6rem; border-top:1px dashed #2a3441; }
   .vadmin button { margin:0; }
@@ -2985,6 +2996,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
     <button class="navbtn" data-page="Atak">ATAK-CIV</button>
     <button class="navbtn" data-page="Wintak">WinTAK</button>
     <button class="navbtn" data-page="Takx">TAKX</button>
+    <button class="navbtn" data-page="Maps">Mappe</button>
     <button class="navbtn" data-page="TakLogin">Login TAK</button>
     <button class="navbtn" data-page="Onboard">ATAK Onboarding</button>
     <button class="navbtn lockbtn" id="lockBtn" style="display:none;"></button>
@@ -3264,6 +3276,23 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <div id="takxFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
       <div id="takxDone" class="muted" style="margin-top:.4rem;"></div>
     </div>
+    </div>
+  </div>
+
+  <!-- PAGINA MAPPE: sorgenti mappa per ATAK (operatori) + aggiornamento (riservato) -->
+  <div id="pageMaps" style="display:none;">
+    <div class="card"><div id="mapsView" class="muted">Caricamento…</div></div>
+    <div class="adminonly">
+      <div class="admintitle">🔧 Gestione mappe (riservata)</div>
+      <div class="card">
+        <div class="muted" style="font-size:.85rem;">
+          Sorgenti mappa da <a href="https://github.com/joshuafuller/ATAK-Maps" target="_blank" rel="noopener">github.com/joshuafuller/ATAK-Maps</a>
+          (licenza MIT): satellitari, topografiche, stradali, nautiche, aeronautiche e overlay.
+          L'aggiornamento scarica l'ultima release e sostituisce le mappe ospitate.
+        </div>
+        <button id="mapsSync" style="margin-top:.6rem;">🔄 Aggiorna dall'ultima release</button>
+        <span id="mapsSyncState" class="muted" style="font-size:.85rem; margin-left:.4rem;"></span>
+      </div>
     </div>
   </div>
 
@@ -3805,12 +3834,13 @@ $('file').onchange=(ev)=>{
 
 // ---- Navigazione a schede ----
 function showPage(name){
-  ['Login','Tak','Atak','Wintak','Takx','TakLogin','Onboard'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
+  ['Login','Tak','Atak','Wintak','Takx','Maps','TakLogin','Onboard'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
   document.querySelectorAll('.navbtn').forEach(b=> b.classList.toggle('active', b.dataset.page===name));
   if(name==='Atak')     loadExisting('atak','atak-civ');
   if(name==='Wintak')   loadExisting('wintak','wintak-civ');
   if(name==='Takx')     loadExisting('takx','takx-civ');
   if(name==='Onboard')  loadOnboard();
+  if(name==='Maps')     loadMaps();
   if(name==='TakLogin'){ loadTakState(); loadTakGroups(); loadTakUsers(); }
 }
 document.querySelectorAll('.navbtn[data-page]').forEach(b=> b.onclick=()=>showPage(b.dataset.page));
@@ -3845,6 +3875,7 @@ function applyProtect(){
   // gestione download visibile solo se sbloccato; viste prodotto ridisegnate (pulsanti 🗑)
   document.querySelectorAll('.adminonly').forEach(el=> el.style.display = locked ? 'none' : '');
   PRODS.forEach(p=>{ if(viewData[p.id]) renderView(p.id); });
+  if(mapsData) renderMaps();
 }
 function renderProtectCard(){
   const p=protect.isProtected;
@@ -4139,6 +4170,7 @@ function renderView(id){
   if(others.length){ const d=document.createElement('details'); d.className='more';
     const su=document.createElement('summary'); su.textContent='Altri plugin, senza versione indicata ('+others.length+')'; d.appendChild(su);
     d.appendChild(viewList(id, others, false)); box.appendChild(d); }
+  if(id==='atak-civ' && sel) renderRepoBox(box, sel);
   if(canModify() && sel){
     const ad=document.createElement('div'); ad.className='vadmin';
     const b1=document.createElement('button'); b1.className='stop'; b1.textContent='🗑 Elimina la versione '+sel;
@@ -4148,6 +4180,137 @@ function renderView(id){
     box.appendChild(ad);
   }
 }
+
+// ---- Indirizzi assoluti (per ATAK e per i link tak://) ----
+const APPBASE = location.origin + '/takupdater/';
+const takImport = url => 'tak://com.atakmap.app/import?url=' + encodeURIComponent(url);
+function copyText(t, btn){
+  const done=()=>{ if(btn){ const o=btn.textContent; btn.textContent='✓ Copiato'; setTimeout(()=>btn.textContent=o,1500); } };
+  if(navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t).then(done, ()=>prompt('Copia:', t));
+  else prompt('Copia:', t);
+}
+function certHelp(){
+  const d=document.createElement('div'); d.className='muted'; d.style.fontSize='.8rem'; d.style.marginTop='.5rem';
+  d.innerHTML='Certificato del server (da installare una volta): '
+    +'<a href="api/ca-truststore.p12" download>truststore per ATAK (.p12, password <code>atakatak</code>)</a> · '
+    +'<a href="api/ca.crt" download>certificato per telefono/PC (.crt)</a>';
+  return d;
+}
+
+// ---- ATAK: repository plugin (Update Server) ----
+async function renderRepoBox(box, sel){
+  const det=document.createElement('details'); det.className='repobox';
+  const su=document.createElement('summary'); su.textContent='📲 Installa e aggiorna i plugin direttamente da ATAK'; det.appendChild(su);
+  const rb=document.createElement('div'); rb.className='rb'; det.appendChild(rb);
+  box.appendChild(det);
+  const url=APPBASE+'atak/'+sel;
+  rb.innerHTML='<div>ATAK può leggere questo server come <b>Update Server</b>: vede i plugin della versione '
+    +escHtml(sel)+', li installa e segnala gli aggiornamenti.</div>'
+    +'<div class="urlrow"><code id="repoUrl_'+sel.replace(/\./g,'_')+'"></code><button class="secondary">Copia</button></div>'
+    +'<ol>'
+    +'<li>Scarica sul telefono il <a href="api/ca-truststore.p12" download>certificato del server per ATAK</a> (.p12).</li>'
+    +'<li>In ATAK apri le <b>Impostazioni</b> e cerca <b>«Update Server»</b> (sezione gestione app/plugin).</li>'
+    +'<li>In <b>«Update Server CA»</b> seleziona il file scaricato; password <code>atakatak</code>.</li>'
+    +'<li>Attiva l\'Update Server e inserisci l\'indirizzo qui sopra.</li>'
+    +'<li>Dal gestore dei plugin aggiorna l\'elenco: compaiono i plugin del server, pronti da installare.</li>'
+    +'</ol><div class="muted" id="repoSum" style="font-size:.82rem;">Lettura del repository…</div>';
+  rb.querySelector('code').textContent=url;
+  rb.querySelector('.urlrow button').onclick=(e)=>copyText(url, e.target);
+  det.ontoggle=async ()=>{
+    if(!det.open || det.dataset.loaded) return; det.dataset.loaded='1';
+    const sum=rb.querySelector('#repoSum');
+    let j; try{ j=await (await fetch('api/atakrepo?version='+encodeURIComponent(sel))).json(); }catch(e){ sum.textContent='Repository non disponibile.'; return; }
+    if(j.error || !j.version){ sum.textContent=j.error||'Nessun APK per questa versione.'; return; }
+    const pl=j.items.filter(i=>i.type==='plugin').length, ap=j.items.length-pl;
+    sum.innerHTML=''; const h=document.createElement('div');
+    h.textContent='ATAK vedrà '+pl+' plugin e '+ap+' app'+(j.unreadable>0?' ('+j.unreadable+' APK non leggibili, esclusi)':'')+':';
+    sum.appendChild(h);
+    const list=document.createElement('div'); list.style.maxHeight='260px'; list.style.overflow='auto'; list.style.marginTop='.3rem';
+    j.items.forEach(i=>{
+      const r=document.createElement('div'); r.className='ritem';
+      const img=document.createElement('img'); img.loading='lazy'; img.src='api/atakrepo/icon?version='+encodeURIComponent(j.version)+'&pkg='+encodeURIComponent(i.package);
+      const l=document.createElement('span'); l.className='rl'; l.textContent=i.label+'  '+i.versionName; l.title=i.package+' · '+i.file;
+      const t=document.createElement('span'); t.className='rt'; t.textContent=i.type==='plugin'?'plugin':'app';
+      r.append(img,l,t); list.appendChild(r);
+    });
+    sum.appendChild(list);
+  };
+}
+
+// ---- Mappe (ATAK-Maps) ----
+let mapsData=null, mapsFilter='';
+async function loadMaps(){
+  try{ mapsData=await (await fetch('api/maps')).json(); }catch(e){ mapsData={maps:[]}; }
+  renderMaps();
+}
+function renderMaps(){
+  const box=$('mapsView'); if(!box || !mapsData) return;
+  box.innerHTML=''; box.className='';
+  const head=document.createElement('div'); head.className='vhead';
+  const h=document.createElement('h2'); h.textContent='Mappe per ATAK'; head.appendChild(h);
+  if(mapsData.version){ const b=document.createElement('span'); b.className='vbadge'; b.textContent=mapsData.version; head.appendChild(b); }
+  box.appendChild(head);
+  const maps=mapsData.maps||[];
+  if(!maps.length){
+    const d=document.createElement('div'); d.className='muted'; d.style.fontSize='.88rem';
+    d.textContent='Nessuna mappa disponibile.'+(canModify()?' Usa «Aggiorna dall\'ultima release» qui sotto.':'');
+    box.appendChild(d); return;
+  }
+  const packUrl=APPBASE+'maps/pack.zip', link=takImport(packUrl);
+  const a=document.createElement('a'); a.className='bigdl'; a.href=link;
+  a.textContent='📲 Aggiungi tutte le mappe ad ATAK';
+  const sm=document.createElement('small'); sm.textContent=maps.length+' mappe · tocca dal telefono con ATAK installato'; a.appendChild(sm);
+  box.appendChild(a);
+  const qr=document.createElement('div'); qr.className='qrwrap';
+  qr.innerHTML='<img alt="QR">'+'<div class="muted" style="font-size:.84rem; max-width:420px;">Da PC: inquadra il QR con il telefono per importare in ATAK tutte le mappe.<br>'
+    +'In alternativa <a download>scarica il pacchetto (.zip)</a> e aprilo con ATAK (Importa → file).</div>';
+  qr.querySelector('img').src='api/qr?text='+encodeURIComponent(link);
+  qr.querySelector('a').href='maps/pack.zip';
+  box.appendChild(qr);
+  const inp=document.createElement('input'); inp.type='text'; inp.className='vsearch'; inp.placeholder='🔎 Cerca mappa…'; inp.value=mapsFilter;
+  box.appendChild(inp);
+  const listWrap=document.createElement('div'); box.appendChild(listWrap);
+  const draw=()=>{
+    const f=mapsFilter.trim().toLowerCase();
+    const arr=f ? maps.filter(m=>(m.name+' '+m.group+' '+m.rel).toLowerCase().includes(f)) : maps;
+    listWrap.innerHTML='';
+    const groups=[['Mappe base', arr.filter(m=>!m.overlay)], ['Overlay (da usare sopra una mappa base)', arr.filter(m=>m.overlay)]];
+    groups.forEach(([title, items])=>{
+      if(!items.length) return;
+      const hh=document.createElement('h3'); hh.className='prodhdr'; hh.textContent=title+' ('+items.length+')'; listWrap.appendChild(hh);
+      const l=document.createElement('div'); l.className='flist';
+      items.forEach(m=>{
+        const src=APPBASE+'maps/src/'+m.rel.split('/').map(encodeURIComponent).join('/');
+        const row=document.createElement('div'); row.className='frow';
+        const n=document.createElement('a'); n.className='fname'; n.href=takImport(src); n.textContent='📲 '+m.name; n.title='Aggiungi ad ATAK';
+        if(m.needsKey){ const k=document.createElement('span'); k.className='tagkey'; k.textContent='serve chiave API'; n.appendChild(k); }
+        const sub=document.createElement('span'); sub.className='fsub'; sub.textContent=m.group+' · '+m.rel.split('/').pop(); n.appendChild(sub);
+        const g=document.createElement('span'); g.className='sz'; g.textContent=m.overlay?'overlay':'';
+        const x=document.createElement('a'); x.className='iconbtn dl'; x.textContent='⬇'; x.title='Scarica XML'; x.href='maps/src/'+m.rel; x.setAttribute('download','');
+        x.style.textDecoration='none';
+        row.append(n,g,x); l.appendChild(row);
+      });
+      listWrap.appendChild(l);
+    });
+    if(!listWrap.children.length) listWrap.innerHTML='<div class="muted">Nessuna mappa corrisponde alla ricerca.</div>';
+  };
+  inp.oninput=()=>{ mapsFilter=inp.value; draw(); };
+  draw();
+  const note=document.createElement('div'); note.className='muted'; note.style.fontSize='.8rem'; note.style.marginTop='.7rem';
+  note.textContent='Se ATAK non riesce a scaricare una mappa, installa sul telefono il certificato del server oppure usa il pacchetto .zip.';
+  box.appendChild(note); box.appendChild(certHelp());
+  const src=document.createElement('div'); src.className='muted'; src.style.fontSize='.75rem'; src.style.marginTop='.4rem';
+  src.innerHTML='Fonte: <a href="https://github.com/joshuafuller/ATAK-Maps" target="_blank" rel="noopener">ATAK-Maps</a> (MIT)'
+    +(mapsData.updated?' · aggiornate il '+new Date(mapsData.updated).toLocaleDateString():'');
+  box.appendChild(src);
+}
+$('mapsSync').onclick=async ()=>{
+  $('mapsSyncState').textContent='Scaricamento da GitHub…'; $('mapsSyncState').className='muted';
+  const j=await (await fetch('api/maps/sync',{method:'POST'})).json();
+  if(j.ok){ $('mapsSyncState').textContent='✓ '+j.count+' mappe, release '+j.version+'.'; $('mapsSyncState').className='ok'; loadMaps(); }
+  else { $('mapsSyncState').textContent='Errore: '+(j.error||'aggiornamento non riuscito'); $('mapsSyncState').className='err'; }
+};
+
 async function deleteVersion(product, version, keepLatest){
   const p=PRODS.find(x=>x.id===product), vers=prodVersions(product), latest=vers[0];
   const doomed=prodItems(product).filter(i=> i.version && (keepLatest ? i.version!==latest : i.version===version));

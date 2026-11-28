@@ -118,3 +118,25 @@ Scheda **Accesso → Aggiornamento app** (l'intestazione segnala quando c'è una
 Non servono root né password: basta che l'utente del servizio (es. `takadmin`) sia proprietario
 della cartella dell'app (`/opt/takupdater`), come avviene pubblicando con `updateApp.sh`.
 Se l'app non gira come servizio systemd i file vengono sostituiti ma il riavvio va fatto a mano.
+
+## Plugin da ATAK (Update Server)
+
+Il TAK Updater pubblica gli APK di ATAK ospitati (scheda ATAK-CIV) come repository leggibile
+da ATAK, uno per versione: `https://<server>/takupdater/atak/<X.Y.Z>` (o `.../atak/latest`).
+ATAK scarica `product.infz` (indice + icone) e poi gli APK. In ATAK:
+
+1. App Mgmt → **Update Server CA**: importa `https://<server>/takupdater/api/ca-truststore.p12`
+   (password `atakatak`) — serve una volta, ATAK accetta l'Update Server solo in HTTPS;
+2. abilita **Update Server** e inserisci l'indirizzo del repository;
+3. aggiorna l'elenco dei plugin.
+
+## Mappe (ATAK-Maps)
+
+Scheda **Mappe**: sorgenti mappa di [ATAK-Maps](https://github.com/joshuafuller/ATAK-Maps) (MIT),
+aggiornabili dall'ultima release (area riservata). Gli operatori le aggiungono ad ATAK con un
+tocco (`tak://com.atakmap.app/import?url=...`), col QR code o scaricando il data package `.zip`.
+
+## Certificato HTTPS
+
+Il certificato del server è firmato dalla CA privata del TAK Updater (`~/.takupdater/ca.pfx`).
+Per non avere avvisi installa la CA (`/takupdater/api/ca.crt`) sui dispositivi.
