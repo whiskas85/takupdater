@@ -3,6 +3,17 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.2] - 2026-11-29
+
+### Corretto
+- Collegamento al TAK Server con utente e password (porta 8446): il TAK Server 5.x lì non
+  assegna i ruoli con l'autenticazione Basic diretta e risponde 403 con la pagina di login.
+  Ora il TAK Updater fa il login come la pagina web (`POST /oauth/token`, grant `password`) e usa
+  il token ottenuto (`Authorization: Bearer`), riusandolo fino alla scadenza. Con server senza
+  OAuth resta l'autenticazione Basic.
+- I reindirizzamenti del TAK Server non vengono più seguiti in silenzio (si perdevano le
+  credenziali): l'errore mostra dove reindirizza.
+
 ## [2.7.1] - 2026-11-29
 
 ### Migliorato

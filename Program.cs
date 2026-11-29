@@ -2453,8 +2453,10 @@ static partial class Engine
         var handler = new HttpClientHandler
         {
             ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator,
+            AllowAutoRedirect = false,   // un redirect perderebbe le credenziali: meglio vedere la risposta vera
         };
-        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+        // TakTokenHandler: login OAuth (/oauth/token) come la pagina web del TAK Server, poi Bearer.
+        return new HttpClient(new TakTokenHandler { InnerHandler = handler }) { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     static string TakBaseUrl()
@@ -2532,6 +2534,7 @@ static partial class Engine
             401 => "credenziali non accettate (username o password errati, oppure la porta non accetta utente e password: usa la 8446).",
             403 => "utente senza permessi di amministratore: serve role=\"ROLE_ADMIN\" (UserManager.jar usermod -A <utente>), non il gruppo ROLE_ADMIN.",
             404 => "API non trovata: controlla l'URL (es. https://localhost:8446, senza /Marti in fondo).",
+            >= 300 and < 400 => $"il server reindirizza a {resp.Headers.Location}: probabilmente al login, autenticazione non accettata.",
             _ when body.Contains("<html", StringComparison.OrdinalIgnoreCase) && body.Contains("login", StringComparison.OrdinalIgnoreCase)
                  => "il server ha risposto con la pagina di login: autenticazione non accettata su questa porta.",
             _ => null,

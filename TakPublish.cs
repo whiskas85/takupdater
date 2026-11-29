@@ -355,3 +355,106 @@ static partial class Engine
 }
 
 record PublishDto(string? What, string? Version);
+
+// =============================================================================
+//  TakTokenHandler — autenticazione verso il TAK Server con utente e password.
+//
+//  Sulla porta 8446 (senza certificato client) il TAK Server 5.x non assegna i ruoli
+//  con l'autenticazione Basic diretta: la pagina web fa POST /oauth/token
+//  (grant_type=password) e usa il token ottenuto ("Authorization: Bearer ...").
+//  Questo handler fa lo stesso: trasforma le richieste Basic in Bearer, tiene il token
+//  fino alla scadenza e, se il server non supporta /oauth/token, lascia la Basic.
+// =============================================================================
+sealed class TakTokenHandler : DelegatingHandler
+{
+    sealed record Tok(string Value, DateTime Expires);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, Tok> _tokens = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _noOauth = new();
+    readonly SemaphoreSlim _lock = new(1, 1);
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        var auth = request.Headers.Authorization;
+        if (auth?.Scheme != "Basic" || auth.Parameter is null || request.RequestUri is null)
+            return await base.SendAsync(request, ct);
+
+        var baseUrl = request.RequestUri.GetLeftPart(UriPartial.Authority);
+        if (_noOauth.TryGetValue(baseUrl, out var until) && until > DateTime.UtcNow)
+            return await base.SendAsync(request, ct);                       // server senza OAuth: Basic
+
+        var key = baseUrl + "|" + auth.Parameter;
+        if (!_tokens.TryGetValue(key, out var tok) || tok.Expires <= DateTime.UtcNow)
+        {
+            await _lock.WaitAsync(ct);
+            try
+            {
+                if (!_tokens.TryGetValue(key, out tok) || tok.Expires <= DateTime.UtcNow)
+                {
+                    var (t, failure) = await LoginAsync(baseUrl, auth.Parameter, ct);
+                    if (failure is not null) return failure;                // credenziali rifiutate: mostra la risposta
+                    if (t is null) { _noOauth[baseUrl] = DateTime.UtcNow.AddMinutes(10); return await base.SendAsync(request, ct); }
+                    _tokens[key] = tok = t;
+                }
+            }
+            finally { _lock.Release(); }
+        }
+
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", tok!.Value);
+        var resp = await base.SendAsync(request, ct);
+        if ((int)resp.StatusCode is 401) _tokens.TryRemove(key, out _);        // token scaduto/revocato: rifallo alla prossima
+        return resp;
+    }
+
+    // (token, null) = ok · (null, null) = OAuth non disponibile · (null, risposta) = login rifiutato
+    async Task<(Tok?, HttpResponseMessage?)> LoginAsync(string baseUrl, string basicParam, CancellationToken ct)
+    {
+        string user, pass;
+        try
+        {
+            var raw = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(basicParam));
+            var i = raw.IndexOf(':');
+            user = i < 0 ? raw : raw[..i]; pass = i < 0 ? "" : raw[(i + 1)..];
+        }
+        catch { return (null, null); }
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/oauth/token")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "password", ["username"] = user, ["password"] = pass,
+            }),
+        };
+        HttpResponseMessage resp;
+        try { resp = await base.SendAsync(req, ct); }
+        catch { return (null, null); }
+
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        if (resp.IsSuccessStatusCode)
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(body);
+                var token = doc.RootElement.GetProperty("access_token").GetString();
+                var exp = doc.RootElement.TryGetProperty("expires_in", out var e) && e.TryGetInt64(out var s) ? s : 3600;
+                resp.Dispose();
+                if (string.IsNullOrEmpty(token)) return (null, null);
+                return (new Tok(token, DateTime.UtcNow.AddSeconds(Math.Max(60, exp - 60))), null);
+            }
+            catch { resp.Dispose(); return (null, null); }
+        }
+        // 400/401 con errore OAuth = utente o password rifiutati; altro (404, pagina HTML…) = OAuth assente
+        if ((int)resp.StatusCode is 400 or 401 && body.Contains("error", StringComparison.OrdinalIgnoreCase)
+                                             && !body.Contains("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            var r = new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent("Login OAuth rifiutato dal TAK Server: " + body.Trim()),
+                ReasonPhrase = "Unauthorized",
+            };
+            resp.Dispose();
+            return (null, r);
+        }
+        resp.Dispose();
+        return (null, null);
+    }
+}
