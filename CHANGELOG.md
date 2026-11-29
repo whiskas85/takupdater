@@ -3,6 +3,16 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.1] - 2026-11-29
+
+### Migliorato
+- Errori con **dettaglio completo**: oltre al messaggio generico vengono mostrate tutte le cause
+  (TLS, rete, timeout, codice e risposta HTTP). Per il TAK Server viene indicata anche la
+  **causa probabile**: porta 8443 che richiede il certificato client (usare la 8446), servizio
+  non in ascolto, credenziali errate (401), utente senza ruolo amministratore (403).
+- Scheda Login TAK: indicazioni corrette su porta (8446) e ruolo `ROLE_ADMIN` (non il gruppo);
+  indirizzo predefinito `https://localhost:8446`.
+
 ## [2.7.0] - 2026-11-29
 
 ### Aggiunto

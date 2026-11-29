@@ -99,7 +99,7 @@ static partial class Engine
             Directory.Move(tmp, MapsDir);
             return Results.Json(new { ok = true, version = tag, count = n });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ErrDetail(ex) }); }
     }
 
     // Singola sorgente mappa (application/xml: con text/plain ATAK non la riconosce).

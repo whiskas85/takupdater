@@ -212,10 +212,10 @@ static partial class Engine
         {
             using var resp = await TakHttp.SendAsync(req);
             var body = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode) return (false, $"TAK Server: HTTP {(int)resp.StatusCode} {Trunc(body)}");
+            if (!resp.IsSuccessStatusCode) return (false, "TAK Server: " + TakHttpErr(resp, body));
             return (true, (removed > 0 ? "Sostituito" : "Pubblicato") + $" «{filename}» sul TAK Server.");
         }
-        catch (Exception ex) { return (false, "TAK Server non raggiungibile: " + ex.Message); }
+        catch (Exception ex) { return (false, TakErr(ex)); }
     }
 
     // ── Mappa predefinita ─────────────────────────────────────────────────────────
@@ -272,7 +272,7 @@ static partial class Engine
             // 1) crea il profilo (se esiste già il server risponde 200)
             using (var cr = await TakHttp.SendAsync(TakReq(HttpMethod.Post, p)))
                 if (!cr.IsSuccessStatusCode)
-                    return Results.Json(new { ok = false, error = $"TAK Server: creazione profilo HTTP {(int)cr.StatusCode} {Trunc(await cr.Content.ReadAsStringAsync())}" });
+                    return Results.Json(new { ok = false, error = "TAK Server, creazione profilo: " + TakHttpErr(cr, await cr.Content.ReadAsStringAsync()) });
 
             // 2) tipo "Connection", attivo, per tutti i gruppi
             using (var doc = await TakJsonAsync(HttpMethod.Get, p))
@@ -289,7 +289,7 @@ static partial class Engine
                 put.Content = new StringContent(node.ToJsonString(), Encoding.UTF8, "application/json");
                 using var ur = await TakHttp.SendAsync(put);
                 if (!ur.IsSuccessStatusCode)
-                    return Results.Json(new { ok = false, error = $"TAK Server: aggiornamento profilo HTTP {(int)ur.StatusCode}" });
+                    return Results.Json(new { ok = false, error = "TAK Server, aggiornamento profilo: " + TakHttpErr(ur, await ur.Content.ReadAsStringAsync()) });
             }
 
             // 3) sostituisce i file del profilo
@@ -323,7 +323,7 @@ static partial class Engine
                     + ". Verrà inviato ai dispositivi al prossimo collegamento.";
             return Results.Json(new { ok = errors.Count == 0, message = msg, error = errors.Count > 0 ? string.Join("; ", errors.Take(5)) : null });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = "TAK Server non raggiungibile: " + ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = TakErr(ex) }); }
     }
 
     // POST /api/tak/publish {what:"maps"|"config", version?}  (riservato)

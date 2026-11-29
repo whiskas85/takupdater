@@ -411,7 +411,7 @@ static partial class Engine
         }
         catch (Exception ex)
         {
-            return new { status = "error", message = ex.Message };
+            return new { status = "error", message = ErrDetail(ex) };
         }
     }
 
@@ -431,7 +431,7 @@ static partial class Engine
         }
         catch (Exception ex)
         {
-            return Results.Json(new { status = "error", message = $"Errore invio OTP: {ex.Message}" });
+            return Results.Json(new { status = "error", message = $"Errore invio OTP: {ErrDetail(ex)}" });
         }
     }
 
@@ -564,7 +564,7 @@ static partial class Engine
                 .ToList();
             return Results.Json(new { packages = list, installed = instVer ?? "", hostExt });
         }
-        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { error = ErrDetail(ex) }); }
     }
 
     // Home dell'utente reale (se avviato via sudo dall'app, NON quella di root).
@@ -618,7 +618,7 @@ static partial class Engine
             Save(enc with { DlDir = path.Length == 0 ? null : path });
             return Results.Json(new { ok = true, path = DownloadDir() });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ErrDetail(ex) }); }
     }
 
     // ── ATAK Onboarding ────────────────────────────────────────────────────────
@@ -646,7 +646,7 @@ static partial class Engine
             Save(enc with { OnboardDir = path.Length == 0 ? null : path });
             return Results.Json(new { ok = true, path = OnboardingDir() });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ErrDetail(ex) }); }
     }
 
     // Una sezione per ogni sottocartella della cartella base. In ciascuna:
@@ -676,7 +676,7 @@ static partial class Engine
                 sections.Add(new { name = dir.Name, md, files });
             }
         }
-        catch (Exception ex) { return new { error = ex.Message, sections, @base = baseDir }; }
+        catch (Exception ex) { return new { error = ErrDetail(ex), sections, @base = baseDir }; }
         return new { sections, @base = baseDir };
     }
 
@@ -815,7 +815,7 @@ static partial class Engine
             }
             return Results.Json(new { versions });
         }
-        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { error = ErrDetail(ex) }); }
     }
 
     // Scarica lo zip del loadout per una versione ed estrae Plugins/Products in ~/Scaricati/ATAK.
@@ -1001,7 +1001,7 @@ static partial class Engine
             await send(new { finished = true, products = nProd, plugins = nPlug });
         }
         catch (OperationCanceledException) { try { if (partialZip is not null && File.Exists(partialZip)) File.Delete(partialZip); } catch { } }
-        catch (Exception ex) { try { await send(new { error = ex.Message }); } catch { } }
+        catch (Exception ex) { try { await send(new { error = ErrDetail(ex) }); } catch { } }
     }
 
     // Raccoglie i campi di un form HTML. I campi array (nome che finisce con []) vengono
@@ -1184,7 +1184,7 @@ static partial class Engine
         foreach (var (f, _) in files.Where(x => targets.Contains(x.ver)))
         {
             try { var len = f.Length; f.Delete(); n++; bytes += len; }
-            catch (Exception ex) { errors.Add($"{f.Name}: {ex.Message}"); }
+            catch (Exception ex) { errors.Add($"{f.Name}: {ErrDetail(ex)}"); }
         }
         // Rimuove le cartelle rimaste vuote (es. UAS_Tool_5.7.0/).
         foreach (var sub in subs)
@@ -1234,7 +1234,7 @@ static partial class Engine
                 Add(a.GetAttributeValue("data-value", ""), "TAKX-CIV " + CleanText(a.InnerText));
             return Results.Json(new { versions });
         }
-        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { error = ErrDetail(ex) }); }
     }
 
     static async Task<(List<TakxFile>? files, string? error)> FetchTakxFilesAsync(string ver)
@@ -1313,7 +1313,7 @@ static partial class Engine
                 .ToList(),
             });
         }
-        catch (Exception ex) { return Results.Json(new { error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { error = ErrDetail(ex) }); }
     }
 
     // Scarica un file TAKX (installer o risorsa) con avanzamento SSE e verifica SHA256.
@@ -1392,7 +1392,7 @@ static partial class Engine
             await send(new { finished = true, path = dest, size = done, sha256 = hex, verified = f.Sha256 is not null });
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { try { await send(new { error = ex.Message }); } catch { } }
+        catch (Exception ex) { try { await send(new { error = ErrDetail(ex) }); } catch { } }
         finally { try { if (part is not null && File.Exists(part)) File.Delete(part); } catch { } }
     }
 
@@ -1551,7 +1551,7 @@ static partial class Engine
         catch (Exception ex)
         {
             return Results.Json(new { common.current, common.build, common.repo, common.canInstall, common.reason, common.mode, common.running,
-                                      available = false, error = "Controllo aggiornamenti non riuscito: " + ex.Message });
+                                      available = false, error = "Controllo aggiornamenti non riuscito: " + ErrDetail(ex) });
         }
     }
 
@@ -1735,7 +1735,7 @@ static partial class Engine
             catch (Exception ex)
             {
                 try { ReplaceFiles(backup, dst); File.Delete(PendingPath); } catch { }
-                await send(new { error = $"Sostituzione dei file fallita ({ex.Message}): ripristinata la versione {AppVersion}." });
+                await send(new { error = $"Sostituzione dei file fallita ({ErrDetail(ex)}): ripristinata la versione {AppVersion}." });
                 return;
             }
             await send(new { line = $"Sostituiti {n} file in {dst}." });
@@ -1756,7 +1756,7 @@ static partial class Engine
             }
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { try { await send(new { error = ex.Message }); } catch { } }
+        catch (Exception ex) { try { await send(new { error = ErrDetail(ex) }); } catch { } }
         finally { if (!exiting) Interlocked.Exchange(ref _updating, 0); }
     }
 
@@ -1776,7 +1776,7 @@ static partial class Engine
             if (existed) File.Delete(full);
             return Results.Json(new { ok = true, deleted = existed });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ErrDetail(ex) }); }
     }
 
     // Elimina il pacchetto scaricato e lo rimuove anche dal Cestino.
@@ -1792,7 +1792,7 @@ static partial class Engine
             PurgeFromTrash(name);
             return Results.Json(new { ok = true, deleted = existed });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = ErrDetail(ex) }); }
     }
 
     // Tipo di pacchetto installabile su questo host (.deb su Debian/Ubuntu, .rpm su RHEL).
@@ -1866,7 +1866,7 @@ static partial class Engine
             await proc.WaitForExitAsync();
             await send(new { finished = true, exit = proc.ExitCode });
         }
-        catch (Exception ex) { await send(new { error = ex.Message }); }
+        catch (Exception ex) { await send(new { error = ErrDetail(ex) }); }
     }
 
     // ── Installazione del pacchetto scaricato, con output shell in streaming (SSE) ──
@@ -1947,7 +1947,7 @@ static partial class Engine
             await Send(new { finished = true, path = dest, size = done });
         }
         catch (OperationCanceledException) { try { if (File.Exists(dest)) File.Delete(dest); } catch { } }
-        catch (Exception ex) { try { await Send(new { error = ex.Message }); } catch { } }
+        catch (Exception ex) { try { await Send(new { error = ErrDetail(ex) }); } catch { } }
     }
 
     // ── Estrazione seed dal testo del QR (senza interazione console) ───────────────
@@ -2441,7 +2441,7 @@ static partial class Engine
             cli.Send(msg);
             return (MaskEmail(to), null);
         }
-        catch (Exception ex) { return (null, ex.Message); }
+        catch (Exception ex) { return (null, ErrDetail(ex)); }
     }
 
     // ── Gestione login TAK Server (API admin :8443) ──────────────────────────────
@@ -2460,7 +2460,7 @@ static partial class Engine
     static string TakBaseUrl()
     {
         var u = ReadEnc()?.TakApiUrl;
-        return string.IsNullOrWhiteSpace(u) ? "https://localhost:8443" : u!.TrimEnd('/');
+        return string.IsNullOrWhiteSpace(u) ? "https://localhost:8446" : u!.TrimEnd('/');
     }
     static (string? user, string? pass) TakAdminCreds()
     {
@@ -2486,6 +2486,59 @@ static partial class Engine
         return req;
     }
     static string Trunc(string s) => string.IsNullOrEmpty(s) ? "" : (s.Length > 300 ? s[..300] + "…" : s);
+
+    // Messaggio d'errore completo: eccezione + tutte le cause interne (TLS, rete, timeout…).
+    public static string ErrDetail(Exception ex)
+    {
+        var parts = new List<string>();
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            var m = e.Message.Trim();
+            if (e is System.Net.Sockets.SocketException se) m += $" [socket: {se.SocketErrorCode}]";
+            if (e is HttpRequestException he && he.HttpRequestError != HttpRequestError.Unknown) m += $" [{he.HttpRequestError}]";
+            if (e is TaskCanceledException && e.InnerException is TimeoutException) m = "Tempo scaduto: nessuna risposta dal server";
+            if (m.Length > 0 && !parts.Contains(m)) parts.Add(m);
+        }
+        return parts.Count == 0 ? ex.GetType().Name : string.Join(" → ", parts);
+    }
+
+    // Errore di rete verso il TAK Server: dettaglio completo + causa probabile.
+    static string TakErr(Exception ex)
+    {
+        var d = ErrDetail(ex); var url = TakBaseUrl();
+        bool Has(string k) => d.Contains(k, StringComparison.OrdinalIgnoreCase);
+        string? hint = null;
+        if (Has("ConnectionRefused") || Has("refused") || Has("rifiutat"))
+            hint = $"nessun servizio in ascolto su {url}: controlla indirizzo e porta (con utente e password si usa la 8446).";
+        else if (url.Contains(":8443"))
+            // con TLS 1.3 il server chiude la connessione se manca il certificato client:
+            // l'errore appare come "connessione interrotta/reset", non come errore TLS esplicito
+            hint = "la porta 8443 richiede il certificato client: con utente e password usa la 8446 (es. https://localhost:8446).";
+        else if (Has("Tempo scaduto") || Has("timed out") || Has("TimedOut"))
+            hint = $"nessuna risposta da {url}: controlla indirizzo, porta e firewall.";
+        else if (Has("SSL") || Has("TLS") || Has("certificat") || Has("handshake") || Has("SecureConnection") || Has("Authentication failed"))
+            hint = "connessione TLS non riuscita con il TAK Server (porta giusta? HTTPS attivo?).";
+        else if (Has("NameResolution") || Has("No such host") || Has("nome"))
+            hint = $"indirizzo non risolto: {url}.";
+        return $"{d} — {url}" + (hint is null ? "" : $"\nCausa probabile: {hint}");
+    }
+
+    // Risposta HTTP di errore dal TAK Server: codice + corpo + causa probabile.
+    static string TakHttpErr(HttpResponseMessage resp, string body)
+    {
+        var code = (int)resp.StatusCode;
+        var hint = code switch
+        {
+            401 => "credenziali non accettate (username o password errati, oppure la porta non accetta utente e password: usa la 8446).",
+            403 => "utente senza permessi di amministratore: serve role=\"ROLE_ADMIN\" (UserManager.jar usermod -A <utente>), non il gruppo ROLE_ADMIN.",
+            404 => "API non trovata: controlla l'URL (es. https://localhost:8446, senza /Marti in fondo).",
+            _ when body.Contains("<html", StringComparison.OrdinalIgnoreCase) && body.Contains("login", StringComparison.OrdinalIgnoreCase)
+                 => "il server ha risposto con la pagina di login: autenticazione non accettata su questa porta.",
+            _ => null,
+        };
+        return $"HTTP {code} {resp.ReasonPhrase}" + (string.IsNullOrWhiteSpace(body) ? "" : $": {Trunc(body.Trim())}")
+             + (hint is null ? "" : $"\nCausa probabile: {hint}");
+    }
 
     public static object TakState()
     {
@@ -2521,10 +2574,10 @@ static partial class Engine
         {
             var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Get, "/Marti/api/version"));
             var txt  = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}", body = Trunc(txt) });
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = TakHttpErr(resp, txt) });
             return Results.Json(new { ok = true, version = txt.Trim() });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = TakErr(ex) }); }
     }
 
     public static async Task<IResult> TakListUsersAsync()
@@ -2533,10 +2586,10 @@ static partial class Engine
         {
             var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Get, "/Marti/api/user-management/api/list-users"));
             var txt  = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}", body = Trunc(txt) });
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = TakHttpErr(resp, txt) });
             return Results.Json(new { ok = true, users = ExtractUsernames(txt) });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = TakErr(ex) }); }
     }
 
     public static async Task<IResult> TakGroupsAsync()
@@ -2566,10 +2619,10 @@ static partial class Engine
         {
             var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Post, "/Marti/api/user-management/api/new-user", body));
             var txt  = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}: {Trunc(txt)}" });
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = TakHttpErr(resp, txt) });
             return Results.Json(new { ok = true, username, password, groups });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = TakErr(ex) }); }
     }
 
     public static async Task<IResult> TakChangePasswordAsync(TakUserDto? dto)
@@ -2585,10 +2638,10 @@ static partial class Engine
         {
             var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Put, "/Marti/api/user-management/api/change-user-password", body));
             var txt  = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}: {Trunc(txt)}" });
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = TakHttpErr(resp, txt) });
             return Results.Json(new { ok = true, username, password });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = TakErr(ex) }); }
     }
 
     public static async Task<IResult> TakDeleteUserAsync(string? username)
@@ -2600,10 +2653,10 @@ static partial class Engine
             var resp = await TakHttp.SendAsync(TakReq(HttpMethod.Delete,
                 "/Marti/api/user-management/api/delete-user/" + Uri.EscapeDataString(u)));
             var txt  = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = $"HTTP {(int)resp.StatusCode}: {Trunc(txt)}" });
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { ok = false, error = TakHttpErr(resp, txt) });
             return Results.Json(new { ok = true });
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = TakErr(ex) }); }
     }
 
     // Genera una password conforme alla policy TAK (≥15, maiusc/minusc/numero/speciale, no apici/spazi).
@@ -2893,7 +2946,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
            font-size:.95rem; cursor:pointer; margin:.5rem .4rem .1rem 0; }
   button.secondary { background:#2a3441; }
   button:disabled { opacity:.5; cursor:default; }
-  .ok { color:#5ed17a; } .err { color:#ff6b6b; } .muted { color:#9aa6b2; }
+  .ok { color:#5ed17a; } .err { color:#ff6b6b; white-space:pre-wrap; } .muted { color:#9aa6b2; }
   #msg { min-height:1.3em; margin:.4rem 0; font-size:.9rem; }
   .pill { font-size:.8rem; padding:.15rem .5rem; border-radius:999px; background:#2a3441; }
   #wrap { position:relative; width:min(80vw,360px); aspect-ratio:1/1; margin:.6rem 0;
@@ -3343,11 +3396,13 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
     <div class="card" id="takCfgCard">
       <h2>Connessione TAK Server <span class="pill" id="takCfgStatus">—</span></h2>
       <div class="muted" style="font-size:.85rem;">
-        API admin del TAK Server (porta 8443). Serve un utente con <code>ROLE_ADMIN</code>
-        presente in <code>UserAuthenticationFile.xml</code>. Le credenziali sono salvate cifrate.
+        API admin del TAK Server con utente e password: porta <b>8446</b> (la 8443 richiede il certificato client).
+        L'utente deve avere il <b>ruolo</b> di amministratore (<code>role="ROLE_ADMIN"</code> in <code>UserAuthenticationFile.xml</code>,
+        impostato con <code>UserManager.jar usermod -A &lt;utente&gt;</code>): un <i>gruppo</i> chiamato ROLE_ADMIN non basta.
+        Le credenziali sono salvate cifrate.
       </div>
       <label>URL API</label>
-      <input id="takUrl" type="text" placeholder="https://localhost:8443">
+      <input id="takUrl" type="text" placeholder="https://localhost:8446">
       <label>Username admin</label>
       <input id="takUser" type="text" autocomplete="off">
       <label>Password admin <span class="muted" id="takPassHint"></span></label>
@@ -4517,7 +4572,7 @@ $('takVerify').onclick = async ()=>{
   $('takVerState').textContent='Verifica…'; $('takVerState').className='muted';
   const j = await (await fetch('api/tak/version')).json();
   if(j.ok){ $('takVerState').textContent='✓ Connesso — '+j.version; $('takVerState').className='ok'; }
-  else { $('takVerState').textContent='✗ '+(j.error||'Errore')+(j.body?(' — '+j.body):''); $('takVerState').className='err'; }
+  else { $('takVerState').textContent='✗ '+(j.error||'Errore')+(j.body?(' — '+j.body):''); $('takVerState').className='err'; $('takVerState').style.whiteSpace='pre-wrap'; }
 };
 async function loadTakGroups(){
   const sel=$('newGroups'); if(!sel) return;
