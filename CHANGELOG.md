@@ -3,6 +3,18 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.5] - 2026-11-29
+
+### Corretto
+- **Download che si bloccavano «in pausa» sui telefoni**: il server non rispondeva alle richieste
+  `HEAD` (405) e non permetteva di riprendere un download interrotto (`Range`). Ora tutti i download
+  (onboarding, APK, «Scarica tutto», mappe, configurazione, certificati) supportano `HEAD`, la ripresa
+  (`Range`/`If-Range`) e l'`ETag`.
+- I file generati al volo (pacchetto di onboarding, mappe, configurazione, truststore) vengono generati
+  una volta e riusati: una ripresa riceve esattamente gli stessi byte (prima cambiavano a ogni richiesta).
+- Lo zip «Scarica tutto» non è più generato in streaming senza dimensione: viene costruito una volta in
+  una cache su disco (`~/.takupdater/cache`) e servito come file normale, con dimensione e ripresa.
+
 ## [2.7.4] - 2026-11-29
 
 ### Modificato

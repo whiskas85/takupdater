@@ -171,8 +171,8 @@ static partial class Engine
         if (!ValidRepoVer(ver)) return Results.NotFound();
         var (v, _, _) = await RepoSetAsync(ver);
         if (v is null) return Results.NotFound();
-        var data = BuildUpdateConfigPackage($"{PublicBase(ctx)}/atak/{v}", v);
-        return Results.File(data, "application/zip", $"TAKUpdater-UpdateServer-ATAK-{v}.zip");
+        var data = Generated($"cfg|{v}|{PublicBase(ctx)}", () => BuildUpdateConfigPackage($"{PublicBase(ctx)}/atak/{v}", v));
+        return DownloadBytes(data, "application/zip", $"TAKUpdater-UpdateServer-ATAK-{v}.zip");
     }
 
     // ── Pubblicazione sul TAK Server ──────────────────────────────────────────────

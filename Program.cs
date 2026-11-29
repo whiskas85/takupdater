@@ -158,20 +158,20 @@ app.MapMethods("/atak/{ver}/product.infz", getHead, (string ver) => Engine.RepoI
 app.MapMethods("/atak/{ver}/product.inf",  getHead, (string ver) => Engine.RepoInfAsync(ver));
 app.MapMethods("/atak/{ver}/apk/{file}",   getHead, (string ver, string file) => Engine.RepoApkAsync(ver, file));
 app.MapGet ("/api/atakrepo",        (string? version) => Engine.RepoSummaryAsync(version));
-app.MapGet ("/api/atakrepo/config.zip", (HttpContext c, string? version) => Engine.RepoConfigPackageAsync(c, version));
+app.MapMethods("/api/atakrepo/config.zip", getHead, (HttpContext c, string? version) => Engine.RepoConfigPackageAsync(c, version));
 app.MapPost("/api/tak/publish",    (HttpContext c, PublishDto dto) => Engine.TakPublishAsync(c, dto));
 app.MapGet ("/api/atakrepo/icon",   (string version, string pkg) => Engine.RepoIconAsync(version, pkg));
-app.MapGet ("/api/ca.crt",          () => Engine.CaCertPem());
-app.MapGet ("/api/ca-truststore.p12", () => Engine.CaTruststore());
+app.MapMethods("/api/ca.crt", getHead, () => Engine.CaCertPem());
+app.MapMethods("/api/ca-truststore.p12", getHead, () => Engine.CaTruststore());
 app.MapGet ("/api/maps",            () => Results.Json(Engine.MapsInfo()));
 app.MapPost("/api/maps/sync",       () => Engine.MapsSyncAsync());
 app.MapPost("/api/maps/default",    (TextDto dto) => Engine.SetMapsDefault(dto));
 app.MapPost("/api/tak/maps-profile", () => Engine.TakMapsProfileAsync());
-app.MapGet ("/maps/src/{**rel}",    (string rel) => Engine.MapsSource(rel));
-app.MapGet ("/maps/pack.zip",       () => Engine.MapsPackage());
+app.MapMethods("/maps/src/{**rel}", getHead, (string rel) => Engine.MapsSource(rel));
+app.MapMethods("/maps/pack.zip", getHead, () => Engine.MapsPackage());
 app.MapGet ("/api/qr",              (string? text) => Engine.QrPng(text));
-app.MapGet ("/api/loadout/zip",     (HttpContext c, string? product, string? version) => Engine.LoadoutZipAsync(c, product, version));
-app.MapGet ("/api/loadout/file",    (string product, string name) => Engine.ServeLoadoutFile(product, name));
+app.MapMethods("/api/loadout/zip", getHead, (string? product, string? version) => Engine.LoadoutZipAsync(product, version));
+app.MapMethods("/api/loadout/file", getHead, (string product, string name) => Engine.ServeLoadoutFile(product, name));
 app.MapGet ("/api/version",         () => Results.Json(Engine.AppVersionInfo()));
 app.MapGet ("/api/update/check",    (bool? force) => Engine.UpdateCheckAsync(force == true));
 app.MapGet ("/api/update/install",  (HttpContext c) => Engine.UpdateInstallSseAsync(c));
@@ -184,7 +184,7 @@ app.MapGet ("/api/browse",          (string? path) => Results.Json(Engine.Browse
 app.MapGet ("/api/onboard/dir",      () => Results.Json(Engine.GetOnboardDir()));
 app.MapPost("/api/onboard/dir",      (TextDto dto) => Engine.SetOnboardDir(dto));
 app.MapGet ("/api/onboard/sections", () => Results.Json(Engine.OnboardSections()));
-app.MapGet ("/api/onboard/file",     (HttpContext c, string section, string name, string? raw) => Engine.ServeOnboardFileAsync(c, section, name, raw is "1" or "true"));
+app.MapMethods("/api/onboard/file", getHead, (HttpContext c, string section, string name, string? raw) => Engine.ServeOnboardFileAsync(c, section, name, raw is "1" or "true"));
 app.MapGet ("/api/protect/state",          (HttpContext c) => Results.Json(Engine.ProtectState(c)));
 app.MapPost("/api/protect/enable",         (HttpContext c, ProtectDto dto) => Engine.ProtectEnable(c, dto));
 app.MapPost("/api/protect/disable",        (HttpContext c) => Engine.ProtectDisable(c));
@@ -696,12 +696,15 @@ static partial class Engine
         {
             try
             {
-                var data = await InjectUpdateServerAsync(pf.FileName, PublicBase(ctx));
-                if (data is not null) return Results.File(data, "application/zip", stamped);
+                var fi = new FileInfo(pf.FileName);
+                var (ver, _, _) = await RepoSetAsync("latest");
+                var key = $"onb|{fi.FullName}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}|{PublicBase(ctx)}|{ver}";
+                var data = await GeneratedAsync(key, () => InjectUpdateServerAsync(pf.FileName, PublicBase(ctx)));
+                if (data is not null) return DownloadBytes(data, "application/zip", stamped);
             }
             catch { /* in caso di problemi si serve il pacchetto originale */ }
         }
-        return Results.File(pf.FileName, "application/zip", stamped);
+        return DownloadFile(pf.FileName, "application/zip", stamped);
     }
 
     public static IResult ServeOnboardFile(string section, string name)
@@ -715,7 +718,7 @@ static partial class Engine
         if (!secDir.StartsWith(baseDir + Path.DirectorySeparatorChar)) return Results.NotFound();
         var full = Path.GetFullPath(Path.Combine(secDir, rel));
         if (!full.StartsWith(secDir + Path.DirectorySeparatorChar) || !File.Exists(full)) return Results.NotFound();
-        return Results.File(full, "application/octet-stream", Path.GetFileName(full));
+        return DownloadFile(full, "application/octet-stream", Path.GetFileName(full));
     }
 
     // Serve al browser un file estratto (download del singolo APK).
@@ -727,7 +730,7 @@ static partial class Engine
         var baseDir = Path.GetFullPath(LoadoutDir(product));
         var full = Path.GetFullPath(Path.Combine(baseDir, rel));
         if (!full.StartsWith(baseDir + Path.DirectorySeparatorChar) || !File.Exists(full)) return Results.NotFound();
-        return Results.File(full, "application/octet-stream", Path.GetFileName(full));
+        return DownloadFile(full, "application/octet-stream", Path.GetFileName(full));
     }
 
     // Rimuove dal Cestino (XDG Trash) eventuali copie del file (anche con suffisso .2, ecc.).
@@ -1116,47 +1119,6 @@ static partial class Engine
         if ((m = Regex.Match(name, @"(\d+\.\d+\.\d+)(?:\.\d+)?\.(?:wpk|exe|msi|sh|zip|jar)$", RegexOptions.IgnoreCase)).Success) return m.Groups[1].Value;
         if (isProduct && (m = Regex.Match(name, @"[_\-](\d+\.\d+\.\d+)[_\-.]")).Success) return m.Groups[1].Value;
         return null;
-    }
-
-    // Zip al volo di prodotto + plugin di una versione (download unico per gli operatori).
-    public static async Task LoadoutZipAsync(HttpContext ctx, string? product, string? version)
-    {
-        if (!ValidProduct(product) || !Regex.IsMatch(version ?? "", @"^\d+\.\d+\.\d+$")) { ctx.Response.StatusCode = 400; return; }
-        var baseDir = LoadoutDir(product!);
-        var files = new List<(string full, string entry, DateTime mtime)>();
-        foreach (var sub in new[] { "Products", "Plugins" })
-        {
-            var d = Path.Combine(baseDir, sub);
-            if (!Directory.Exists(d)) continue;
-            foreach (var f in new DirectoryInfo(d).GetFiles("*", SearchOption.AllDirectories).OrderBy(f => f.FullName))
-            {
-                var rel = Path.GetRelativePath(d, f.FullName).Replace('\\', '/');
-                if (HostVersion(rel, sub != "Plugins") == version) files.Add((f.FullName, sub + "/" + rel, f.LastWriteTime));
-            }
-        }
-        if (files.Count == 0) { ctx.Response.StatusCode = 404; return; }
-
-        var name = $"{Products[product!].label}-{version}.zip";
-        ctx.Response.ContentType = "application/zip";
-        ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{name}\"";
-        ctx.Response.Headers.CacheControl = "no-store";
-        // ZipArchive scrive in modo sincrono sullo stream di risposta.
-        var bodyCtl = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpBodyControlFeature>();
-        if (bodyCtl is not null) bodyCtl.AllowSynchronousIO = true;
-        try
-        {
-            using var za = new ZipArchive(ctx.Response.Body, ZipArchiveMode.Create, leaveOpen: true);
-            foreach (var (full, entry, mtime) in files)
-            {
-                var e = za.CreateEntry(entry, CompressionLevel.NoCompression);   // apk/exe sono già compressi
-                e.LastWriteTime = mtime;
-                await using var es = e.Open();
-                await using var fs = File.OpenRead(full);
-                await fs.CopyToAsync(es, ctx.RequestAborted);
-            }
-        }
-        catch (OperationCanceledException) { }
-        catch (IOException) { }   // client disconnesso
     }
 
     // Elimina tutti i file (prodotti, plugin, SDK) di una versione; con KeepLatest=true

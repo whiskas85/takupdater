@@ -72,13 +72,15 @@ static partial class Engine
 
     // ── Download pubblici della CA ──────────────────────────────────────────────
     public static IResult CaCertPem() =>
-        Results.File(System.Text.Encoding.ASCII.GetBytes(LoadOrCreateCa().ExportCertificatePem() + "\n"),
-                     "application/x-x509-ca-cert", "TAK-Updater-CA.crt");
+        DownloadBytes(System.Text.Encoding.ASCII.GetBytes(LoadOrCreateCa().ExportCertificatePem() + "\n"),
+                      "application/x-x509-ca-cert", "TAK-Updater-CA.crt");
 
     public static IResult CaTruststore()
     {
-        var coll = new X509Certificate2Collection(new X509Certificate2(LoadOrCreateCa().RawData));
-        return Results.File(coll.Export(X509ContentType.Pkcs12, TruststorePassword)!,
-                            "application/x-pkcs12", "TAK-Updater-truststore.p12");
+        // generato una volta: l'export PKCS12 usa sale casuale, una ripresa deve avere gli stessi byte
+        var data = Generated("truststore", () =>
+            new X509Certificate2Collection(new X509Certificate2(LoadOrCreateCa().RawData))
+                .Export(X509ContentType.Pkcs12, TruststorePassword)!);
+        return DownloadBytes(data, "application/x-pkcs12", "TAK-Updater-truststore.p12");
     }
 }

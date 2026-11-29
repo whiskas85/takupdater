@@ -110,12 +110,17 @@ static partial class Engine
         var baseDir = Path.GetFullPath(MapsDir);
         var full = Path.GetFullPath(Path.Combine(baseDir, rel));
         if (!full.StartsWith(baseDir + Path.DirectorySeparatorChar) || !File.Exists(full)) return Results.NotFound();
-        return Results.File(full, "application/xml", Path.GetFileName(full));
+        return DownloadFile(full, "application/xml", Path.GetFileName(full));
     }
 
     // Data package ATAK con tutte le mappe (UID fisso: reimportandolo sostituisce il precedente).
-    public static IResult MapsPackage() =>
-        BuildMapsPackage() is { } data ? Results.File(data, "application/zip", "Mappe-ATAK.zip") : Results.NotFound();
+    public static IResult MapsPackage()
+    {
+        var stamp = File.Exists(MapsVersionFile) ? File.GetLastWriteTimeUtc(MapsVersionFile).Ticks : 0;
+        if (MapList().Count == 0) return Results.NotFound();
+        var data = Generated($"maps|{stamp}|{MapsDefault()}", () => BuildMapsPackage()!);
+        return DownloadBytes(data, "application/zip", "Mappe-ATAK.zip");
+    }
 
     // Data package con tutte le mappe + .pref che seleziona la mappa predefinita.
     static byte[]? BuildMapsPackage()
