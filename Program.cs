@@ -64,7 +64,14 @@ builder.Logging.AddProvider(new DiagLoggerProvider());
 builder.Logging.AddFilter<DiagLoggerProvider>("Microsoft.AspNetCore.Server.Kestrel", LogLevel.Debug);
 var (port, cert) = Engine.SetupHttps(preferredPort);
 builder.WebHost.ConfigureKestrel(o =>
-    o.Listen(System.Net.IPAddress.Any, port, lo => lo.UseHttps(cert)));
+{
+    o.Listen(System.Net.IPAddress.Any, port, lo => lo.UseHttps(cert));
+    // Niente "velocità minima" di lettura: su reti lente o a scatti (ZeroTier in relay, 4G)
+    // Kestrel chiudeva a metà i download (< 240 B/s per 5 s). ATAK non controlla la
+    // lunghezza del file ricevuto e passava un APK troncato all'installer di Android.
+    o.Limits.MinResponseDataRate = null;
+    o.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(5);
+});
 
 var app = builder.Build();
 

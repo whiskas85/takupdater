@@ -131,13 +131,15 @@ static partial class Engine
           .Append("os requirement, tak prereq (e.g. plugin-api), apk size\n");
         foreach (var e in items)
         {
-            var type = e.PluginApi is null ? "app" : "plugin";
+            // ATAK stesso dichiara "plugin-api" nel manifest ma è un'app, non un plugin.
+            var isCore = Regex.IsMatch(e.Package, @"^com\.atakmap\.app(\.[a-z]+)?$");
+            var type = e.PluginApi is null || isCore ? "app" : "plugin";
             var desc = $"{e.Label} {e.VersionName}" + (e.PluginApi is null ? "" : $" — ATAK {ver}") + " (TAK Updater)";
             sb.Append(string.Join(",", new[]
             {
                 "Android", type, InfClean(e.Package), InfClean(e.Label), InfClean(e.VersionName), e.VersionCode.ToString(),
                 apkBase + Uri.EscapeDataString(RepoApkName(e)), IconName(e), InfClean(desc), e.Sha256,
-                e.MinSdk.ToString(), InfClean(e.PluginApi ?? ""), e.Size.ToString(),
+                e.MinSdk.ToString(), isCore ? "" : InfClean(e.PluginApi ?? ""), e.Size.ToString(),
             })).Append('\n');
         }
         return sb.ToString();

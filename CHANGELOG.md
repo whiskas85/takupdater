@@ -3,6 +3,21 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.10] - 2026-11-29
+
+### Corretto
+- **Plugin che da ATAK si scaricano ma non si installano**: dal codice di ATAK, il download
+  (`GetApkOperation`) non verifica né la lunghezza né lo SHA256 del file ricevuto; se la connessione si
+  chiude prima della fine, ATAK passa all'installer di Android un APK troncato («problema con il file
+  dell'app»). Chrome invece si accorge dell'interruzione e mette il download «in pausa».
+  Il server non chiude più i download lenti o a scatti (Kestrel li interrompeva sotto i 240 B/s,
+  frequente con ZeroTier in relay o rete mobile).
+- Nel repository ATAK stesso compare come *app* e non come plugin.
+
+### Migliorato
+- Diagnostica download: un trasferimento chiuso a metà è segnalato come «INCOMPLETO al N%», con
+  l'avviso quando si tratta di un APK chiesto da ATAK.
+
 ## [2.7.9] - 2026-11-29
 
 ### Corretto

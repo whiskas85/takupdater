@@ -58,9 +58,15 @@ static class DiagLog
         {
             var total = ctx.Response.ContentLength;
             var aborted = ctx.RequestAborted.IsCancellationRequested;
-            var state = error is not null ? "ERRORE " + Engine.ErrDetail(error)
+            var head = HttpMethods.IsHead(ctx.Request.Method);
+            var partial = !head && total is long t && counter.Bytes < t;
+            var pct = partial && total > 0 ? $" al {100.0 * counter.Bytes / total!.Value:F0}%" : "";
+            var state = error is not null && !aborted ? "ERRORE " + Engine.ErrDetail(error)
+                      : partial ? $"INCOMPLETO{pct}: connessione chiusa prima della fine"
+                                  + (aborted ? " (dal dispositivo o dalla rete)" : "")
+                                  + (path.StartsWith("/atak/") ? " ⇒ ATAK installerebbe un APK troncato" : "")
                       : aborted ? "INTERROTTO dal client"
-                      : total is long t && counter.Bytes < t && !HttpMethods.IsHead(ctx.Request.Method) ? "INCOMPLETO" : "ok";
+                      : "ok";
             Add($"← {ip} {ctx.Response.StatusCode} {Fmt(counter.Bytes)}{(total is long tt ? " / " + Fmt(tt) : "")} in {sw.Elapsed.TotalSeconds:F1}s {state}");
         }
     }
@@ -110,6 +116,8 @@ sealed class DiagLoggerProvider : ILoggerProvider
             var text = msg + (ex is null ? "" : " — " + Engine.ErrDetail(ex));
             if (msg.Contains("Failed to authenticate HTTPS connection"))
                 text += "  ⇒ il dispositivo ha rifiutato il certificato del server: installa la CA del TAK Updater (/takupdater/api/ca.crt) sul dispositivo.";
+            if (msg.Contains("minimum data rate"))
+                text += "  ⇒ il dispositivo riceveva troppo lentamente: la rete (es. ZeroTier in relay) è lenta o a scatti.";
             // solo ciò che serve: handshake TLS falliti, connessioni chiuse/interrotte, errori
             if (level >= LogLevel.Warning
                 || System.Text.RegularExpressions.Regex.IsMatch(text, "HTTPS|TLS|SSL|handshake|certificat|authenticate|abort|reset|timed out|timeout|EOF",
