@@ -3,6 +3,16 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.6.0] - 2026-11-29
+
+### Aggiunto
+- Il **pacchetto di collegamento al TAK Server** scaricato dalla scheda ATAK Onboarding include
+  ora anche la configurazione dell'Update Server: alle preferenze già presenti vengono aggiunte
+  al volo le chiavi dell'Update Server (indirizzo della versione ATAK più recente) e il
+  certificato del TAK Updater. Un solo import collega il dispositivo al TAK Server e ai plugin.
+  Il file nella cartella di onboarding non viene modificato; iTAK e WinTAK restano invariati;
+  `?raw=1` scarica il pacchetto originale.
+
 ## [2.5.0] - 2026-11-28
 
 ### Aggiunto

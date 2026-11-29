@@ -182,7 +182,7 @@ app.MapGet ("/api/browse",          (string? path) => Results.Json(Engine.Browse
 app.MapGet ("/api/onboard/dir",      () => Results.Json(Engine.GetOnboardDir()));
 app.MapPost("/api/onboard/dir",      (TextDto dto) => Engine.SetOnboardDir(dto));
 app.MapGet ("/api/onboard/sections", () => Results.Json(Engine.OnboardSections()));
-app.MapGet ("/api/onboard/file",     (string section, string name) => Engine.ServeOnboardFile(section, name));
+app.MapGet ("/api/onboard/file",     (HttpContext c, string section, string name, string? raw) => Engine.ServeOnboardFileAsync(c, section, name, raw is "1" or "true"));
 app.MapGet ("/api/protect/state",          (HttpContext c) => Results.Json(Engine.ProtectState(c)));
 app.MapPost("/api/protect/enable",         (HttpContext c, ProtectDto dto) => Engine.ProtectEnable(c, dto));
 app.MapPost("/api/protect/disable",        (HttpContext c) => Engine.ProtectDisable(c));
@@ -678,7 +678,23 @@ static partial class Engine
         return new { sections, @base = baseDir };
     }
 
-    // Serve al browser un singolo file di onboarding (download).
+    // Serve al browser un singolo file di onboarding (download). Ai pacchetti di
+    // collegamento delle sezioni ATAK aggiunge al volo la configurazione dell'Update
+    // Server (vedi TakPublish.cs); ?raw=1 scarica il file originale.
+    public static async Task<IResult> ServeOnboardFileAsync(HttpContext ctx, string section, string name, bool raw)
+    {
+        var r = ServeOnboardFile(section, name);
+        if (raw || r is not Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult pf || !IsAtakSection(section)
+            || !pf.FileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return r;
+        try
+        {
+            var data = await InjectUpdateServerAsync(pf.FileName, PublicBase(ctx));
+            if (data is not null) return Results.File(data, "application/zip", Path.GetFileName(pf.FileName));
+        }
+        catch { /* in caso di problemi si serve il pacchetto originale */ }
+        return r;
+    }
+
     public static IResult ServeOnboardFile(string section, string name)
     {
         var sec = (section ?? "").Trim();
@@ -4219,6 +4235,8 @@ async function renderRepoBox(box, sel){
     +escHtml(sel)+', li installa e segnala gli aggiornamenti.</div>'
     +'<h3 class="prodhdr">⚙️ Configurazione automatica (consigliata)</h3>'
     +'<div>Un file che, aperto con ATAK, <b>attiva l\'Update Server, imposta l\'indirizzo e importa il certificato</b> in un colpo solo.</div>'
+    +'<div class="muted" style="font-size:.84rem; margin-top:.3rem;">✅ Il <b>pacchetto di collegamento al TAK Server</b> della scheda <b>ATAK Onboarding</b> la include già: '
+    +'chi fa l\'onboarding non deve fare altro. Questo file serve per i dispositivi già collegati.</div>'
     +'<a class="bigdl cfgdl" download>⬇ Scarica la configurazione per ATAK<small>data package .zip · da aprire con ATAK (Importa → file)</small></a>'
     +'<div class="qrwrap"><img alt="QR"><div class="muted" style="font-size:.84rem; max-width:420px;">'
     +'Dal telefono: <a class="cfgtak">tocca qui per importarla in ATAK</a>.<br>Da PC: inquadra il QR con il telefono.<br>'

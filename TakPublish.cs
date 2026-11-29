@@ -15,6 +15,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 
 static partial class Engine
 {
@@ -65,6 +66,100 @@ static partial class Engine
             ("certs/takupdater-ca.p12", p12),
             ("certs/takupdater-updateserver.pref", new UTF8Encoding(false).GetBytes(pref)),
         });
+    }
+
+    // ── Pacchetto di collegamento al TAK Server (onboarding) + Update Server ──────
+    // Sezioni di onboarding per ATAK (Android); iTAK e WinTAK restano invariati.
+    static bool IsAtakSection(string? section)
+    {
+        var s = (section ?? "").ToLowerInvariant();
+        return s.Contains("atak") || s.Contains("android");
+    }
+
+    static string ReadEntryText(ZipArchiveEntry e)
+    {
+        using var r = new StreamReader(e.Open(), Encoding.UTF8);
+        return r.ReadToEnd();
+    }
+
+    // Aggiunge alle preferenze ATAK le chiavi dell'Update Server (sostituendo quelle presenti).
+    static string? InjectUpdateServerPrefs(string xml, string repoUrl)
+    {
+        System.Xml.Linq.XDocument doc;
+        try { doc = System.Xml.Linq.XDocument.Parse(xml); } catch { return null; }
+        var root = doc.Root;
+        if (root is null || root.Name.LocalName != "preferences") return null;
+        var app = root.Elements("preference").FirstOrDefault(e =>
+            (string?)e.Attribute("name") is "com.atakmap.app_preferences" or "com.atakmap.civ_preferences");
+        if (app is null)
+        {
+            app = new System.Xml.Linq.XElement("preference",
+                new System.Xml.Linq.XAttribute("version", "1"), new System.Xml.Linq.XAttribute("name", "com.atakmap.app_preferences"));
+            root.Add(app);
+        }
+        void Set(string key, string cls, string val)
+        {
+            app.Elements("entry").Where(e => (string?)e.Attribute("key") == key).Remove();
+            app.Add(new System.Xml.Linq.XElement("entry",
+                new System.Xml.Linq.XAttribute("key", key), new System.Xml.Linq.XAttribute("class", cls), val));
+        }
+        Set("appMgmtEnableUpdateServer", "class java.lang.Boolean", "true");
+        Set("atakUpdateServerUrl", "class java.lang.String", repoUrl);
+        Set("updateServerCaLocation", "class java.lang.String", "cert/takupdater-ca.p12");
+        Set("updateServerCaPassword", "class java.lang.String", TruststorePassword);
+        return "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n" + root.ToString() + "\n";
+    }
+
+    // Copia del pacchetto di onboarding con la configurazione dell'Update Server aggiunta:
+    // chiavi nel .pref esistente + CA del TAK Updater (certs/takupdater-ca.p12) nel manifest.
+    // null = pacchetto non riconosciuto o nessun APK da offrire (si serve l'originale).
+    static async Task<byte[]?> InjectUpdateServerAsync(string zipPath, string baseUrl)
+    {
+        var (ver, _, _) = await RepoSetAsync("latest");
+        if (ver is null) return null;
+
+        using var src = ZipFile.OpenRead(zipPath);
+        static string N(ZipArchiveEntry e) => e.FullName.Replace('\\', '/');
+        var man = src.Entries.FirstOrDefault(e => N(e).EndsWith("MANIFEST/manifest.xml", StringComparison.OrdinalIgnoreCase));
+        if (man is null) return null;
+        var rootDir = N(man)[..^"MANIFEST/manifest.xml".Length];          // es. "ATAK/" o ""
+        var pref = src.Entries.FirstOrDefault(e => N(e).StartsWith(rootDir, StringComparison.Ordinal)
+                                                && e.Name.EndsWith(".pref", StringComparison.OrdinalIgnoreCase)
+                                                && ReadEntryText(e).Contains("<preferences"));
+        if (pref is null) return null;
+
+        var manText = ReadEntryText(man);
+        var close = manText.LastIndexOf("</Contents>", StringComparison.Ordinal);
+        if (close < 0) return null;
+        const string caRel = "certs/takupdater-ca.p12";
+        if (!manText.Contains(caRel))
+            manText = manText[..close] + $"  <Content ignore=\"false\" zipEntry=\"{caRel}\"/>\n  " + manText[close..];
+        var prefText = InjectUpdateServerPrefs(ReadEntryText(pref), $"{baseUrl}/atak/{ver}");
+        if (prefText is null) return null;
+        var p12 = new X509Certificate2Collection(new X509Certificate2(LoadOrCreateCa().RawData))
+                      .Export(X509ContentType.Pkcs12, TruststorePassword)!;
+
+        using var ms = new MemoryStream();
+        using (var dst = new ZipArchive(ms, ZipArchiveMode.Create, true))
+        {
+            foreach (var e in src.Entries)
+            {
+                var name = N(e);
+                if (name == rootDir + caRel) continue;                       // la riscriviamo sotto
+                var ne = dst.CreateEntry(e.FullName);
+                ne.LastWriteTime = e.LastWriteTime;
+                if (e.Name.Length == 0) continue;                            // cartella
+                using var w = ne.Open();
+                if (e == man || e == pref)
+                {
+                    var bytes = new UTF8Encoding(false).GetBytes(e == man ? manText : prefText);
+                    w.Write(bytes);
+                }
+                else { using var r = e.Open(); r.CopyTo(w); }
+            }
+            using (var w = dst.CreateEntry(rootDir + caRel).Open()) w.Write(p12);
+        }
+        return ms.ToArray();
     }
 
     // Download pubblico per gli operatori: /api/atakrepo/config.zip?version=5.8.0
