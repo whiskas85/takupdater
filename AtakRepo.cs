@@ -112,6 +112,11 @@ static partial class Engine
         return (ver, items, versions);
     }
 
+    // Nome dell'APK nel repository: nome originale + inizio dello SHA256 (es. ...-release-0d46e565.apk).
+    // ATAK salva l'APK in atak/support/apks/remote/ con questo nome e non cancella mai le copie
+    // vecchie: con un nome legato al contenuto non riusa file vecchi o rovinati da tentativi falliti.
+    static string RepoApkName(ApkEntry e) => Path.GetFileNameWithoutExtension(e.FileName) + "-" + e.Sha256[..8] + ".apk";
+
     static string InfClean(string? s) => Regex.Replace((s ?? "").Replace(',', ' '), @"\s+", " ").Trim();
     static string IconName(ApkEntry e) => "icons/" + Regex.Replace(e.Package, @"[^A-Za-z0-9._-]", "_") + ".png";
 
@@ -131,7 +136,7 @@ static partial class Engine
             sb.Append(string.Join(",", new[]
             {
                 "Android", type, InfClean(e.Package), InfClean(e.Label), InfClean(e.VersionName), e.VersionCode.ToString(),
-                apkBase + Uri.EscapeDataString(e.FileName), IconName(e), InfClean(desc), e.Sha256,
+                apkBase + Uri.EscapeDataString(RepoApkName(e)), IconName(e), InfClean(desc), e.Sha256,
                 e.MinSdk.ToString(), InfClean(e.PluginApi ?? ""), e.Size.ToString(),
             })).Append('\n');
         }
@@ -207,10 +212,10 @@ static partial class Engine
     {
         if (!ValidRepoVer(ver)) return Results.NotFound();
         var (_, items, _) = await RepoSetAsync(ver);
-        var e = items.FirstOrDefault(x => x.FileName == file);
+        var e = items.FirstOrDefault(x => RepoApkName(x) == file) ?? items.FirstOrDefault(x => x.FileName == file);
         return e is null || !File.Exists(e.Full)
             ? Results.NotFound()
-            : Results.File(e.Full, "application/vnd.android.package-archive", e.FileName, enableRangeProcessing: true);
+            : Results.File(e.Full, "application/vnd.android.package-archive", RepoApkName(e), enableRangeProcessing: true);
     }
 
     public static async Task<IResult> RepoIconAsync(string ver, string pkg)

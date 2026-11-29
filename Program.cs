@@ -164,6 +164,15 @@ app.MapMethods("/atak/{ver}/product.inf",  getHead, (HttpContext c, string ver) 
 app.MapMethods("/atak/{ver}/apk/{file}",   getHead, (string ver, string file) => Engine.RepoApkAsync(ver, file));
 // percorso con la versione ripetuta (/atak/5.8.0/5.8.0/apk/...): indici vecchi già in cache su ATAK
 app.MapMethods("/atak/{ver}/{ver2}/apk/{file}", getHead, (string ver, string ver2, string file) => Engine.RepoApkAsync(ver, file));
+// qualsiasi altro indirizzo costruito da ATAK sotto /atak/<versione>/ che finisce con un .apk
+// (es. URL assoluto concatenato al percorso): si serve l'APK con quel nome
+app.MapMethods("/atak/{ver}/{**rest}", getHead, (string ver, string rest) =>
+{
+    var last = Uri.UnescapeDataString((rest ?? "").TrimEnd('/').Split('/').Last());
+    return last.EndsWith(".apk", StringComparison.OrdinalIgnoreCase)
+        ? Engine.RepoApkAsync(ver, last)
+        : Task.FromResult(Results.NotFound());
+});
 app.MapGet ("/api/atakrepo",        (string? version) => Engine.RepoSummaryAsync(version));
 app.MapMethods("/api/atakrepo/config.zip", getHead, (HttpContext c, string? version) => Engine.RepoConfigPackageAsync(c, version));
 app.MapPost("/api/tak/publish",    (HttpContext c, PublishDto dto) => Engine.TakPublishAsync(c, dto));

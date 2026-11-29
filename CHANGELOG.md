@@ -3,6 +3,17 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.9] - 2026-11-29
+
+### Corretto
+- **«Si è verificato un problema con il file dell'app» installando i plugin da ATAK**: ATAK salva
+  gli APK in `atak/support/apks/remote/` e non cancella mai le copie vecchie; i tentativi falliti
+  (404) avevano lasciato file rovinati con lo stesso nome, che ATAK continuava a passare
+  all'installer. Ora nel repository ogni APK ha un nome legato al contenuto
+  (`…-release-<inizio SHA256>.apk`): ATAK lo scarica sempre di nuovo e non riusa file vecchi.
+- Il server accetta qualsiasi indirizzo costruito da ATAK sotto `/atak/<versione>/` che finisca con
+  il nome di un APK (versione ripetuta, indirizzo assoluto concatenato, nome vecchio o nuovo).
+
 ## [2.7.8] - 2026-11-29
 
 ### Corretto
