@@ -107,6 +107,8 @@ static partial class Engine
         Set("atakUpdateServerUrl", "class java.lang.String", repoUrl);
         Set("updateServerCaLocation", "class java.lang.String", "cert/takupdater-ca.p12");
         Set("updateServerCaPassword", "class java.lang.String", TruststorePassword);
+        // ATAK chiede i Device Profile "Connection" (es. mappe) solo se questa opzione è attiva (default: no)
+        Set("deviceProfileEnableOnConnect", "class java.lang.Boolean", "true");
         return "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n" + root.ToString() + "\n";
     }
 

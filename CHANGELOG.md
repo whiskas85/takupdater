@@ -3,6 +3,13 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.3] - 2026-11-29
+
+### Corretto
+- Il pacchetto di onboarding ATAK attiva anche `deviceProfileEnableOnConnect`: senza questa
+  opzione (spenta di default) ATAK non chiede al TAK Server i Device Profile di tipo
+  «Connection», quindi le mappe del profilo «TAK Updater - Mappe» non arrivavano.
+
 ## [2.7.2] - 2026-11-29
 
 ### Corretto
