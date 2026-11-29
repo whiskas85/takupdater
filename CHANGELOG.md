@@ -3,6 +3,14 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.4] - 2026-11-29
+
+### Modificato
+- I pacchetti `.zip` della scheda ATAK Onboarding si scaricano con data e ora nel nome
+  (es. `TAK_Server_2026-11-29_1032.zip`): sul telefono non si confondono con copie già
+  scaricate. Il contenuto non cambia: ATAK riconosce il pacchetto dal manifest (UID e nome
+  interni invariati) e un reimport sostituisce il precedente. `&raw=1` mantiene il nome originale.
+
 ## [2.7.3] - 2026-11-29
 
 ### Corretto

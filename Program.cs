@@ -682,19 +682,26 @@ static partial class Engine
 
     // Serve al browser un singolo file di onboarding (download). Ai pacchetti di
     // collegamento delle sezioni ATAK aggiunge al volo la configurazione dell'Update
-    // Server (vedi TakPublish.cs); ?raw=1 scarica il file originale.
+    // Server (vedi TakPublish.cs); ?raw=1 scarica il file originale, col nome originale.
+    // Gli zip vengono scaricati con data e ora nel nome (es. TAK_Server_2026-11-29_1032.zip):
+    // sul telefono non si confondono con copie vecchie. ATAK riconosce il pacchetto dal
+    // manifest (UID e "name" interni restano invariati), non dal nome del file.
     public static async Task<IResult> ServeOnboardFileAsync(HttpContext ctx, string section, string name, bool raw)
     {
         var r = ServeOnboardFile(section, name);
-        if (raw || r is not Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult pf || !IsAtakSection(section)
+        if (raw || r is not Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult pf
             || !pf.FileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return r;
-        try
+        var stamped = $"{Path.GetFileNameWithoutExtension(pf.FileName)}_{DateTime.Now:yyyy-MM-dd_HHmm}.zip";
+        if (IsAtakSection(section))
         {
-            var data = await InjectUpdateServerAsync(pf.FileName, PublicBase(ctx));
-            if (data is not null) return Results.File(data, "application/zip", Path.GetFileName(pf.FileName));
+            try
+            {
+                var data = await InjectUpdateServerAsync(pf.FileName, PublicBase(ctx));
+                if (data is not null) return Results.File(data, "application/zip", stamped);
+            }
+            catch { /* in caso di problemi si serve il pacchetto originale */ }
         }
-        catch { /* in caso di problemi si serve il pacchetto originale */ }
-        return r;
+        return Results.File(pf.FileName, "application/zip", stamped);
     }
 
     public static IResult ServeOnboardFile(string section, string name)
