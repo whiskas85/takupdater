@@ -115,7 +115,10 @@ static partial class Engine
     static string InfClean(string? s) => Regex.Replace((s ?? "").Replace(',', ' '), @"\s+", " ").Trim();
     static string IconName(ApkEntry e) => "icons/" + Regex.Replace(e.Package, @"[^A-Za-z0-9._-]", "_") + ".png";
 
-    static string BuildProductInf(string ver, List<ApkEntry> items)
+    // apkBase: indirizzo assoluto della cartella APK (es. https://host/takupdater/atak/5.8.0/apk/).
+    // Link assoluti: alcune versioni di ATAK risolvono male i percorsi relativi
+    // (chiedevano /atak/5.8.0/5.8.0/apk/... e ricevevano 404).
+    static string BuildProductInf(string ver, List<ApkEntry> items, string apkBase)
     {
         var sb = new StringBuilder();
         sb.Append("#platform (Android Windows or iOS), type (app or plugin), full package name, display/label, version, ")
@@ -128,7 +131,7 @@ static partial class Engine
             sb.Append(string.Join(",", new[]
             {
                 "Android", type, InfClean(e.Package), InfClean(e.Label), InfClean(e.VersionName), e.VersionCode.ToString(),
-                "apk/" + Uri.EscapeDataString(e.FileName), IconName(e), InfClean(desc), e.Sha256,
+                apkBase + Uri.EscapeDataString(e.FileName), IconName(e), InfClean(desc), e.Sha256,
                 e.MinSdk.ToString(), InfClean(e.PluginApi ?? ""), e.Size.ToString(),
             })).Append('\n');
         }
@@ -159,11 +162,11 @@ static partial class Engine
 
     static readonly ConcurrentDictionary<string, byte[]> _infzCache = new();
 
-    static async Task<(byte[]? data, string? inf)> RepoIndexAsync(string ver)
+    static async Task<(byte[]? data, string? inf)> RepoIndexAsync(string ver, string baseUrl)
     {
         var (v, items, _) = await RepoSetAsync(ver);
         if (v is null) return (null, null);
-        var inf = BuildProductInf(v, items);
+        var inf = BuildProductInf(v, items, $"{baseUrl}/atak/{v}/apk/");
         var key = v + "|" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(inf)));
         if (_infzCache.TryGetValue(key, out var cached)) return (cached, inf);
         using var ms = new MemoryStream();
@@ -186,17 +189,17 @@ static partial class Engine
     static bool ValidRepoVer(string? v) => v == "latest" || Regex.IsMatch(v ?? "", @"^\d+\.\d+\.\d+$");
 
     // ── Endpoint pubblici letti da ATAK ───────────────────────────────────────
-    public static async Task<IResult> RepoInfzAsync(string ver)
+    public static async Task<IResult> RepoInfzAsync(HttpContext ctx, string ver)
     {
         if (!ValidRepoVer(ver)) return Results.NotFound();
-        var (data, _) = await RepoIndexAsync(ver);
+        var (data, _) = await RepoIndexAsync(ver, PublicBase(ctx));
         return data is null ? Results.NotFound() : Results.File(data, "application/zip", "product.infz");
     }
 
-    public static async Task<IResult> RepoInfAsync(string ver)
+    public static async Task<IResult> RepoInfAsync(HttpContext ctx, string ver)
     {
         if (!ValidRepoVer(ver)) return Results.NotFound();
-        var (_, inf) = await RepoIndexAsync(ver);
+        var (_, inf) = await RepoIndexAsync(ver, PublicBase(ctx));
         return inf is null ? Results.NotFound() : Results.Text(inf, "text/plain; charset=utf-8");
     }
 

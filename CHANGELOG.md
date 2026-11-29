@@ -3,6 +3,14 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.8] - 2026-11-29
+
+### Corretto
+- **Installazione dei plugin da ATAK**: ATAK (client okhttp) risolveva male il percorso relativo
+  degli APK e chiedeva `/atak/5.8.0/5.8.0/apk/...` (404), quindi l'installazione non partiva.
+  Ora `product.inf` contiene l'indirizzo assoluto di ogni APK; il server accetta anche il percorso
+  con la versione ripetuta, per i dispositivi che hanno ancora in cache l'indice vecchio.
+
 ## [2.7.7] - 2026-11-29
 
 ### Corretto

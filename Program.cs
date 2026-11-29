@@ -159,9 +159,11 @@ app.MapPost("/api/loadout/delete",  (LoadoutDelDto dto) => Engine.LoadoutDelete(
 app.MapPost("/api/loadout/delete-version", (LoadoutVerDelDto dto) => Engine.LoadoutDeleteVersion(dto));
 // Repository plugin per ATAK (Update Server) e mappe: pubblici, letti da ATAK.
 string[] getHead = { "GET", "HEAD" };
-app.MapMethods("/atak/{ver}/product.infz", getHead, (string ver) => Engine.RepoInfzAsync(ver));
-app.MapMethods("/atak/{ver}/product.inf",  getHead, (string ver) => Engine.RepoInfAsync(ver));
+app.MapMethods("/atak/{ver}/product.infz", getHead, (HttpContext c, string ver) => Engine.RepoInfzAsync(c, ver));
+app.MapMethods("/atak/{ver}/product.inf",  getHead, (HttpContext c, string ver) => Engine.RepoInfAsync(c, ver));
 app.MapMethods("/atak/{ver}/apk/{file}",   getHead, (string ver, string file) => Engine.RepoApkAsync(ver, file));
+// percorso con la versione ripetuta (/atak/5.8.0/5.8.0/apk/...): indici vecchi già in cache su ATAK
+app.MapMethods("/atak/{ver}/{ver2}/apk/{file}", getHead, (string ver, string ver2, string file) => Engine.RepoApkAsync(ver, file));
 app.MapGet ("/api/atakrepo",        (string? version) => Engine.RepoSummaryAsync(version));
 app.MapMethods("/api/atakrepo/config.zip", getHead, (HttpContext c, string? version) => Engine.RepoConfigPackageAsync(c, version));
 app.MapPost("/api/tak/publish",    (HttpContext c, PublishDto dto) => Engine.TakPublishAsync(c, dto));
