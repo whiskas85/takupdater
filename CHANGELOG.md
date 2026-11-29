@@ -3,6 +3,15 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.6] - 2026-11-29
+
+### Aggiunto
+- **Diagnostica download** (scheda Accesso): per ogni download mostra client e browser, richiesta
+  (anche le riprese `Range`), risposta, byte inviati, durata e interruzioni; registra anche gli
+  errori di connessione e di certificato (es. il telefono che rifiuta il certificato del server),
+  che avvengono prima della richiesta. Le stesse righe sono nel log del servizio
+  (`journalctl -u takupdater`).
+
 ## [2.7.5] - 2026-11-29
 
 ### Corretto

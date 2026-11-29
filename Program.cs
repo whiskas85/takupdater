@@ -58,7 +58,10 @@ if (portIdx >= 0 && portIdx + 1 < args.Length && int.TryParse(args[portIdx + 1],
     preferredPort = pArg;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Logging.ClearProviders();           // niente log di Kestrel/Hosting
+builder.Logging.ClearProviders();           // niente log di Kestrel/Hosting…
+// …tranne connessioni/TLS di Kestrel, raccolti nella diagnostica dei download (Diag.cs)
+builder.Logging.AddProvider(new DiagLoggerProvider());
+builder.Logging.AddFilter<DiagLoggerProvider>("Microsoft.AspNetCore.Server.Kestrel", LogLevel.Debug);
 var (port, cert) = Engine.SetupHttps(preferredPort);
 builder.WebHost.ConfigureKestrel(o =>
     o.Listen(System.Net.IPAddress.Any, port, lo => lo.UseHttps(cert)));
@@ -68,6 +71,7 @@ var app = builder.Build();
 // L'app è servita sotto il prefisso /takupdater (es. https://host/takupdater).
 // UsePathBase rimuove il prefisso dalle richieste, così le route /api/... restano invariate.
 app.UsePathBase("/takupdater");
+app.Use(DiagLog.Middleware);   // diagnostica dei download (Diag.cs)
 
 // L'app risponde SOLO sotto /takupdater. La radice "/" è una pagina "hub" separata
 // (futuro menu dei servizi); gli altri percorsi senza prefisso danno 404.
@@ -147,6 +151,7 @@ app.MapPost("/api/installed",   (InstalledDto dto) => Engine.SetInstalled(dto));
 app.MapGet ("/api/packages",    () => Engine.GetPackagesAsync());
 app.MapGet ("/api/download",    (HttpContext c, int index) => Engine.DownloadSseAsync(c, index));
 app.MapGet ("/api/local",       () => Results.Json(Engine.LocalFiles()));
+app.MapGet ("/api/diag/downloads", () => Results.Json(DiagLog.Get()));
 app.MapGet ("/api/loadout/versions",(string product) => Engine.LoadoutVersionsAsync(product));
 app.MapGet ("/api/loadout/download",(HttpContext c, string product, string version) => Engine.LoadoutDownloadSseAsync(c, product, version));
 app.MapGet ("/api/loadout/list",    (string product) => Results.Json(Engine.LoadoutList(product)));
@@ -2244,7 +2249,7 @@ static partial class Engine
         "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
         "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/maps/default", "/api/install", "/api/restart",
         "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
-        "/api/tak", "/api/quit",
+        "/api/tak", "/api/quit", "/api/diag",
     };
     public static bool IsRestrictedPath(string path) =>
         RestrictedPrefixes.Any(p => path.StartsWith(p, StringComparison.OrdinalIgnoreCase));
@@ -3156,6 +3161,17 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <div id="updPhase" class="muted" style="font-size:.85rem;"></div>
       <div id="updLog" class="flist" style="max-height:220px; overflow:auto; font-family:monospace; font-size:.75rem;"></div>
     </div>
+  </div>
+
+  <!-- Diagnostica download -->
+  <div class="card" id="diagCard">
+    <h2>🩺 Diagnostica download</h2>
+    <div class="muted" style="font-size:.85rem;">
+      Ultimi download e connessioni: chi ha chiesto cosa, cosa ha risposto il server, quanti byte sono
+      arrivati e gli errori di connessione/certificato. Riproduci il problema dal telefono e poi premi «Aggiorna».
+    </div>
+    <button id="diagRefresh" class="secondary" style="margin-top:.5rem;">Aggiorna</button>
+    <pre id="diagLog" style="max-height:320px; overflow:auto; font-size:.72rem; background:#0f1419; border:1px solid #2a3441; border-radius:8px; padding:.5rem; white-space:pre-wrap; margin-top:.5rem;">—</pre>
   </div>
 
   <!-- Cartella download -->
@@ -4669,6 +4685,12 @@ function waitRestart(ver){
   setTimeout(tick,4000);
 }
 $('updCheck').onclick=()=>checkUpdate(true);
+$('diagRefresh').onclick=async ()=>{
+  const el=$('diagLog'); el.textContent='Lettura…';
+  try{ const j=await (await fetch('api/diag/downloads')).json();
+    el.textContent = j.error ? j.error : ((j.lines||[]).join('\n') || 'Nessun evento registrato dall\'ultimo avvio.'); }
+  catch(e){ el.textContent='Lettura non riuscita.'; }
+};
 $('appVer').onclick=(e)=>{ e.preventDefault(); showPage('Login'); $('updCard').scrollIntoView({behavior:'smooth'}); };
 $('updInstall').onclick=async ()=>{
   if(!updInfo || !updInfo.available) return;
