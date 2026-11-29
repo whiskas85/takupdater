@@ -3,6 +3,16 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.11] - 2026-11-29
+
+### Corretto
+- **Installazione dei plugin da ATAK (causa vera)**: con i link assoluti introdotti nella 2.7.8, ATAK 5.8
+  non scaricava l'APK con il suo client (okhttp, che si fida della «Update Server CA») ma con un
+  downloader che usa i certificati di sistema di Android: l'handshake TLS veniva rifiutato
+  («certificate unknown» nella diagnostica, nessuna richiesta dell'APK) e all'installer arrivava un
+  file vuoto. Tornati ai link relativi (`apk/<nome>`); il percorso che ATAK costruisce
+  (`/atak/5.8.0/5.8.0/apk/<nome>`) ora è servito correttamente.
+
 ## [2.7.10] - 2026-11-29
 
 ### Corretto

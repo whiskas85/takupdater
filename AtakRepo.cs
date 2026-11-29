@@ -120,9 +120,9 @@ static partial class Engine
     static string InfClean(string? s) => Regex.Replace((s ?? "").Replace(',', ' '), @"\s+", " ").Trim();
     static string IconName(ApkEntry e) => "icons/" + Regex.Replace(e.Package, @"[^A-Za-z0-9._-]", "_") + ".png";
 
-    // apkBase: indirizzo assoluto della cartella APK (es. https://host/takupdater/atak/5.8.0/apk/).
-    // Link assoluti: alcune versioni di ATAK risolvono male i percorsi relativi
-    // (chiedevano /atak/5.8.0/5.8.0/apk/... e ricevevano 404).
+    // apkBase: prefisso del link agli APK (relativo, "apk/": vedi RepoIndexAsync).
+    // ATAK 5.8 risolve i link relativi raddoppiando la versione (/atak/5.8.0/5.8.0/apk/...):
+    // le route di Program.cs servono anche quel percorso.
     static string BuildProductInf(string ver, List<ApkEntry> items, string apkBase)
     {
         var sb = new StringBuilder();
@@ -173,7 +173,12 @@ static partial class Engine
     {
         var (v, items, _) = await RepoSetAsync(ver);
         if (v is null) return (null, null);
-        var inf = BuildProductInf(v, items, $"{baseUrl}/atak/{v}/apk/");
+        // Link RELATIVI ("apk/<nome>"): ATAK 5.8 li scarica con il suo client (okhttp con la
+        // «Update Server CA») e chiede /atak/<v>/<v>/apk/<nome>, servito dalle route tolleranti.
+        // Con link assoluti ATAK usa invece un downloader con i certificati di sistema di Android,
+        // che rifiuta la CA del TAK Updater (handshake TLS «certificate unknown», nessun download)
+        // e poi passa all'installer un file vuoto: «problema con il file dell'app».
+        var inf = BuildProductInf(v, items, "apk/");
         var key = v + "|" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(inf)));
         if (_infzCache.TryGetValue(key, out var cached)) return (cached, inf);
         using var ms = new MemoryStream();
