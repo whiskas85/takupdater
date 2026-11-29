@@ -3,6 +3,16 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.0] - 2026-11-29
+
+### Aggiunto
+- **Mappe inviate in automatico al collegamento**: la gestione mappe crea/aggiorna sul TAK Server
+  il Device Profile «TAK Updater - Mappe» di tipo *Connection* per tutti i gruppi
+  (`/Marti/api/device/profile`). Il TAK Server invia le mappe a ogni dispositivo che si collega,
+  e di nuovo solo quando il profilo cambia.
+- **Mappa predefinita** (OpenTopoMap, modificabile): un `.pref` incluso nel profilo e nel
+  pacchetto «tutte le mappe» seleziona in ATAK la mappa all'import.
+
 ## [2.6.0] - 2026-11-29
 
 ### Aggiunto

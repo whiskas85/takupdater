@@ -165,6 +165,8 @@ app.MapGet ("/api/ca.crt",          () => Engine.CaCertPem());
 app.MapGet ("/api/ca-truststore.p12", () => Engine.CaTruststore());
 app.MapGet ("/api/maps",            () => Results.Json(Engine.MapsInfo()));
 app.MapPost("/api/maps/sync",       () => Engine.MapsSyncAsync());
+app.MapPost("/api/maps/default",    (TextDto dto) => Engine.SetMapsDefault(dto));
+app.MapPost("/api/tak/maps-profile", () => Engine.TakMapsProfileAsync());
 app.MapGet ("/maps/src/{**rel}",    (string rel) => Engine.MapsSource(rel));
 app.MapGet ("/maps/pack.zip",       () => Engine.MapsPackage());
 app.MapGet ("/api/qr",              (string? text) => Engine.QrPng(text));
@@ -2271,7 +2273,7 @@ static partial class Engine
     {
         "/api/credentials", "/api/seed", "/api/login", "/api/otp", "/api/installed",
         "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
-        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/install", "/api/restart",
+        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/maps/default", "/api/install", "/api/restart",
         "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
         "/api/tak", "/api/quit",
     };
@@ -3310,7 +3312,21 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
         </div>
         <button id="mapsSync" style="margin-top:.6rem;">🔄 Aggiorna dall'ultima release</button>
         <span id="mapsSyncState" class="muted" style="font-size:.85rem; margin-left:.4rem;"></span>
-        <div style="margin-top:.6rem;">
+        <h3 class="prodhdr">Mappa predefinita</h3>
+        <div class="urlrow">
+          <select id="mapsDefault" style="width:auto; margin:0; background:#0f1419; color:#e6e6e6; border:1px solid #2a3441; border-radius:8px; padding:.3rem .5rem;"></select>
+          <span id="mapsDefState" class="muted" style="font-size:.82rem;"></span>
+        </div>
+        <div class="muted" style="font-size:.8rem;">Viene selezionata in ATAK quando le mappe vengono importate.</div>
+        <h3 class="prodhdr">Invio automatico al collegamento (Device Profile)</h3>
+        <div class="muted" style="font-size:.84rem;">
+          Crea/aggiorna sul TAK Server il profilo <b>«TAK Updater - Mappe»</b> di tipo <i>Connection</i> per tutti i gruppi:
+          il server invia mappe e mappa predefinita a ogni dispositivo che si collega (e di nuovo solo quando il profilo cambia).
+        </div>
+        <button id="mapsProfile" style="margin-top:.4rem;">📡 Aggiorna il profilo mappe sul TAK Server</button>
+        <span id="mapsProfState" class="muted" style="font-size:.85rem; margin-left:.4rem;"></span>
+        <h3 class="prodhdr">Data package sul TAK Server</h3>
+        <div style="margin-top:.3rem;">
           <button id="mapsPublish" class="secondary">📤 Pubblica le mappe sul TAK Server</button>
           <span id="mapsPubState" class="muted" style="font-size:.85rem; margin-left:.4rem;"></span>
         </div>
@@ -4304,6 +4320,9 @@ function renderMaps(){
   if(mapsData.version){ const b=document.createElement('span'); b.className='vbadge'; b.textContent=mapsData.version; head.appendChild(b); }
   box.appendChild(head);
   const maps=mapsData.maps||[];
+  const sel=$('mapsDefault');
+  if(sel){ sel.innerHTML=''; maps.filter(m=>!m.overlay).forEach(m=>{ const o=document.createElement('option'); o.value=m.name; o.textContent=m.name; sel.appendChild(o); });
+    if(mapsData.defaultMap) sel.value=mapsData.defaultMap; }
   if(!maps.length){
     const d=document.createElement('div'); d.className='muted'; d.style.fontSize='.88rem';
     d.textContent='Nessuna mappa disponibile.'+(canModify()?' Usa «Aggiorna dall\'ultima release» qui sotto.':'');
@@ -4337,6 +4356,7 @@ function renderMaps(){
         const row=document.createElement('div'); row.className='frow';
         const n=document.createElement('a'); n.className='fname'; n.href=takImport(src); n.textContent='📲 '+m.name; n.title='Aggiungi ad ATAK';
         if(m.needsKey){ const k=document.createElement('span'); k.className='tagkey'; k.textContent='serve chiave API'; n.appendChild(k); }
+        if(m.name===mapsData.defaultMap){ const k=document.createElement('span'); k.className='tagkey'; k.style.background='#13251a'; k.style.color='#5ed17a'; k.textContent='★ predefinita'; n.appendChild(k); }
         const sub=document.createElement('span'); sub.className='fsub'; sub.textContent=m.group+' · '+m.rel.split('/').pop(); n.appendChild(sub);
         const g=document.createElement('span'); g.className='sz'; g.textContent=m.overlay?'overlay':'';
         const x=document.createElement('a'); x.className='iconbtn dl'; x.textContent='⬇'; x.title='Scarica XML'; x.href='maps/src/'+m.rel; x.setAttribute('download','');
@@ -4358,6 +4378,20 @@ function renderMaps(){
   box.appendChild(src);
 }
 $('mapsPublish').onclick=()=>publishToTak({what:'maps'}, $('mapsPubState'));
+$('mapsProfile').onclick=async ()=>{
+  if(!confirm('Aggiornare sul TAK Server il profilo «TAK Updater - Mappe»?\nMappe e mappa predefinita verranno inviate a ogni dispositivo che si collega.')) return;
+  const st=$('mapsProfState'); st.textContent='Aggiornamento del profilo sul TAK Server…'; st.className='muted';
+  let j; try{ j=await (await fetch('api/tak/maps-profile',{method:'POST'})).json(); }catch(e){ j={ok:false,error:'richiesta non riuscita'}; }
+  st.textContent = j.ok ? '✓ '+j.message : 'Errore: '+(j.error||'aggiornamento non riuscito')+(j.message?' — '+j.message:'');
+  st.className = j.ok ? 'ok' : 'err';
+};
+$('mapsDefault').onchange=async ()=>{
+  const name=$('mapsDefault').value, st=$('mapsDefState');
+  const j=await (await fetch('api/maps/default',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:name})})).json();
+  st.textContent = j.ok ? '✓ salvata (riaggiorna il profilo per inviarla ai dispositivi)' : 'Errore: '+(j.error||'');
+  st.className = j.ok ? 'ok' : 'err';
+  if(j.ok && mapsData){ mapsData.defaultMap=name; renderMaps(); }
+};
 $('mapsSync').onclick=async ()=>{
   $('mapsSyncState').textContent='Scaricamento da GitHub…'; $('mapsSyncState').className='muted';
   const j=await (await fetch('api/maps/sync',{method:'POST'})).json();

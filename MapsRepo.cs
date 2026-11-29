@@ -55,7 +55,7 @@ static partial class Engine
         if (File.Exists(MapsVersionFile)) { ver = File.ReadAllText(MapsVersionFile).Trim(); when = File.GetLastWriteTime(MapsVersionFile); }
         return new
         {
-            version = ver, updated = when, source = $"https://github.com/{MapsRepoName}",
+            version = ver, updated = when, source = $"https://github.com/{MapsRepoName}", defaultMap = MapsDefault(),
             maps = MapList().Select(m => new { rel = m.Rel, group = m.Group, name = m.Name, overlay = m.Overlay, needsKey = m.NeedsKey }),
         };
     }
@@ -117,32 +117,17 @@ static partial class Engine
     public static IResult MapsPackage() =>
         BuildMapsPackage() is { } data ? Results.File(data, "application/zip", "Mappe-ATAK.zip") : Results.NotFound();
 
+    // Data package con tutte le mappe + .pref che seleziona la mappa predefinita.
     static byte[]? BuildMapsPackage()
     {
         var maps = MapList();
         if (maps.Count == 0) return null;
-        using var ms = new MemoryStream();
-        using (var za = new ZipArchive(ms, ZipArchiveMode.Create, true))
-        {
-            var entries = maps.Select(m => (m, entry: (m.Overlay ? "GRG" : m.Group) + "/" + Path.GetFileName(m.Rel))).ToList();
-            var man = new StringBuilder();
-            man.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MissionPackageManifest version=\"2\">\n   <Configuration>\n")
-               .Append("      <Parameter name=\"uid\" value=\"7d0f3a52-1b6e-4f0e-9c1a-74616b6d6170\"/>\n")
-               .Append("      <Parameter name=\"name\" value=\"Mappe TAK Updater\"/>\n")
-               .Append("      <Parameter name=\"onReceiveImport\" value=\"true\"/>\n")
-               .Append("      <Parameter name=\"onReceiveDelete\" value=\"false\"/>\n   </Configuration>\n   <Contents>\n");
-            foreach (var (_, entry) in entries.OrderBy(x => x.entry))
-                man.Append($"      <Content ignore=\"false\" zipEntry=\"{System.Security.SecurityElement.Escape(entry)}\"/>\n");
-            man.Append("   </Contents>\n</MissionPackageManifest>\n");
-            using (var w = new StreamWriter(za.CreateEntry("MANIFEST/manifest.xml").Open(), new UTF8Encoding(false))) w.Write(man.ToString());
-            foreach (var (m, entry) in entries)
-            {
-                using var s = za.CreateEntry(entry).Open();
-                using var fs = File.OpenRead(Path.Combine(MapsDir, m.Rel));
-                fs.CopyTo(s);
-            }
-        }
-        return ms.ToArray();
+        var files = maps.Select(m => ((m.Overlay ? "GRG" : m.Group) + "/" + Path.GetFileName(m.Rel),
+                                      File.ReadAllBytes(Path.Combine(MapsDir, m.Rel))))
+                        .OrderBy(x => x.Item1).ToList();
+        var def = maps.FirstOrDefault(m => m.Name.Equals(MapsDefault(), StringComparison.OrdinalIgnoreCase));
+        if (def is not null) files.Add(("takupdater-mappa-predefinita.pref", DefaultMapPref(def.Name)));
+        return BuildDataPackage("7d0f3a52-1b6e-4f0e-9c1a-74616b6d6170", "Mappe TAK Updater", true, files);
     }
 
     // QR code (PNG) di un testo, es. il link tak:// di import.

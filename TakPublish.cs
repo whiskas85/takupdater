@@ -218,6 +218,114 @@ static partial class Engine
         catch (Exception ex) { return (false, "TAK Server non raggiungibile: " + ex.Message); }
     }
 
+    // ── Mappa predefinita ─────────────────────────────────────────────────────────
+    static string MapsDefaultPath => Path.Combine(Path.GetDirectoryName(ConfigPath)!, "maps-default.txt");
+    public static string MapsDefault()
+    {
+        try { if (File.Exists(MapsDefaultPath)) { var v = File.ReadAllText(MapsDefaultPath).Trim(); if (v.Length > 0) return v; } } catch { }
+        return "OpenTopoMap";
+    }
+    public static IResult SetMapsDefault(TextDto? dto)
+    {
+        var name = (dto?.Text ?? "").Trim();
+        if (name.Length == 0 || name.Length > 200) return Results.Json(new { ok = false, error = "Nome mappa non valido." });
+        File.WriteAllText(MapsDefaultPath, name);
+        return Results.Json(new { ok = true, name });
+    }
+
+    // .pref che seleziona la mappa predefinita: ATAK, alla modifica di
+    // MobileLayerSelectionAdapter.selected, passa al layer "Mobile" e seleziona la
+    // mappa (con un breve ritardo, pensato proprio per le sorgenti appena importate).
+    static byte[] DefaultMapPref(string mapName) => new UTF8Encoding(false).GetBytes(
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n<preferences>\n" +
+        "  <preference version=\"1\" name=\"com.atakmap.app_preferences\">\n" +
+        $"    <entry key=\"MobileLayerSelectionAdapter.selected\" class=\"class java.lang.String\">{Esc(mapName)}</entry>\n" +
+        "    <entry key=\"lastViewedLayer.active\" class=\"class java.lang.String\">Mobile</entry>\n" +
+        $"    <entry key=\"lastViewedLayer.name\" class=\"class java.lang.String\">{Esc(mapName)}</entry>\n" +
+        "    <entry key=\"lastViewedLayer.autoselect\" class=\"class java.lang.Boolean\">false</entry>\n" +
+        "  </preference>\n</preferences>\n");
+
+    // ── Device Profile del TAK Server: mappe inviate ai dispositivi al collegamento ─
+    // Profilo di tipo "Connection" per tutti i gruppi: il TAK Server lo invia a ogni
+    // dispositivo che si collega (e di nuovo solo quando il profilo cambia).
+    const string MapsProfileName = "TAK Updater - Mappe";
+
+    static async Task<JsonDocument?> TakJsonAsync(HttpMethod m, string path)
+    {
+        using var r = await TakHttp.SendAsync(TakReq(m, path));
+        if (!r.IsSuccessStatusCode) return null;
+        var txt = await r.Content.ReadAsStringAsync();
+        try { return JsonDocument.Parse(txt); } catch { return null; }
+    }
+
+    public static async Task<IResult> TakMapsProfileAsync()
+    {
+        if (TakAdminCreds().user is null)
+            return Results.Json(new { ok = false, error = "Configura prima la connessione al TAK Server (scheda «Login TAK»)." });
+        var maps = MapList();
+        if (maps.Count == 0) return Results.Json(new { ok = false, error = "Nessuna mappa: aggiornale prima da GitHub." });
+        var def = MapsDefault();
+        var defMap = maps.FirstOrDefault(m => m.Name.Equals(def, StringComparison.OrdinalIgnoreCase));
+        var p = "/Marti/api/device/profile/" + Uri.EscapeDataString(MapsProfileName);
+        try
+        {
+            // 1) crea il profilo (se esiste già il server risponde 200)
+            using (var cr = await TakHttp.SendAsync(TakReq(HttpMethod.Post, p)))
+                if (!cr.IsSuccessStatusCode)
+                    return Results.Json(new { ok = false, error = $"TAK Server: creazione profilo HTTP {(int)cr.StatusCode} {Trunc(await cr.Content.ReadAsStringAsync())}" });
+
+            // 2) tipo "Connection", attivo, per tutti i gruppi
+            using (var doc = await TakJsonAsync(HttpMethod.Get, p))
+            {
+                if (doc is null || !doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+                    return Results.Json(new { ok = false, error = "TAK Server: profilo non leggibile dopo la creazione." });
+                var node = System.Text.Json.Nodes.JsonNode.Parse(data.GetRawText())!.AsObject();
+                node["type"] = "Connection";
+                node["active"] = true;
+                node["applyOnConnect"] = true;
+                node["applyOnEnrollment"] = false;
+                node["groupNames"] = new System.Text.Json.Nodes.JsonArray("APPLY_TO_ALL_GROUPS");
+                var put = TakReq(HttpMethod.Put, p);
+                put.Content = new StringContent(node.ToJsonString(), Encoding.UTF8, "application/json");
+                using var ur = await TakHttp.SendAsync(put);
+                if (!ur.IsSuccessStatusCode)
+                    return Results.Json(new { ok = false, error = $"TAK Server: aggiornamento profilo HTTP {(int)ur.StatusCode}" });
+            }
+
+            // 3) sostituisce i file del profilo
+            using (var files = await TakJsonAsync(HttpMethod.Get, p + "/files"))
+                if (files is not null && files.RootElement.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                    foreach (var f in arr.EnumerateArray())
+                        if (f.TryGetProperty("id", out var id))
+                            using (await TakHttp.SendAsync(TakReq(HttpMethod.Delete, $"{p}/file/{id.GetRawText().Trim('"')}"))) { }
+
+            var uploads = new List<(string name, byte[] data)>();
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var m in maps)
+            {
+                var fn = Path.GetFileName(m.Rel);
+                if (!used.Add(fn)) { fn = m.Group + "_" + fn; used.Add(fn); }
+                uploads.Add((fn, File.ReadAllBytes(Path.Combine(MapsDir, m.Rel))));
+            }
+            if (defMap is not null) uploads.Add(("takupdater-mappa-predefinita.pref", DefaultMapPref(defMap.Name)));
+
+            int ok = 0; var errors = new List<string>();
+            foreach (var (name, data) in uploads)
+            {
+                var req = TakReq(HttpMethod.Put, $"{p}/file?filename={Uri.EscapeDataString(name)}");
+                req.Content = new ByteArrayContent(data);
+                req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+                using var r = await TakHttp.SendAsync(req);
+                if (r.IsSuccessStatusCode) ok++; else errors.Add($"{name}: HTTP {(int)r.StatusCode}");
+            }
+            var msg = $"Profilo «{MapsProfileName}» aggiornato: {ok - (defMap is null ? 0 : 1)} mappe"
+                    + (defMap is null ? $" (mappa predefinita «{def}» non trovata tra le mappe)" : $", predefinita «{defMap.Name}»")
+                    + ". Verrà inviato ai dispositivi al prossimo collegamento.";
+            return Results.Json(new { ok = errors.Count == 0, message = msg, error = errors.Count > 0 ? string.Join("; ", errors.Take(5)) : null });
+        }
+        catch (Exception ex) { return Results.Json(new { ok = false, error = "TAK Server non raggiungibile: " + ex.Message }); }
+    }
+
     // POST /api/tak/publish {what:"maps"|"config", version?}  (riservato)
     public static async Task<IResult> TakPublishAsync(HttpContext ctx, PublishDto? dto)
     {
