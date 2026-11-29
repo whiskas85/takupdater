@@ -172,7 +172,7 @@ static partial class Engine
         var (v, _, _) = await RepoSetAsync(ver);
         if (v is null) return Results.NotFound();
         var data = Generated($"cfg|{v}|{PublicBase(ctx)}", () => BuildUpdateConfigPackage($"{PublicBase(ctx)}/atak/{v}", v));
-        return DownloadBytes(data, "application/zip", $"TAKUpdater-UpdateServer-ATAK-{v}.zip");
+        return DownloadBytes(data, "application/zip", Stamped($"TAKUpdater-UpdateServer-ATAK-{v}.zip"));
     }
 
     // ── Pubblicazione sul TAK Server ──────────────────────────────────────────────

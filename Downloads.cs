@@ -33,6 +33,16 @@ static partial class Engine
         return _genCache[key] = data;
     }
 
+    // Nome unico per ogni download degli operatori: "nome_2026-11-29_132045.apk".
+    // Chrome su Android, se il nome esiste già, prova "nome (1)".."nome (100)" e poi resta
+    // in attesa per sempre: con un nome sempre nuovo il problema non si presenta.
+    public static string Stamped(string name)
+    {
+        var ext = name.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ? ".tar.gz" : Path.GetExtension(name);
+        var stem = name[..^ext.Length];
+        return $"{stem}_{DateTime.Now:yyyy-MM-dd_HHmmss}{ext}";
+    }
+
     static EntityTagHeaderValue ETagOf(byte[] d) => new("\"" + Convert.ToHexString(SHA256.HashData(d))[..24] + "\"");
 
     public static IResult DownloadBytes(byte[] data, string contentType, string? name) =>
@@ -102,6 +112,6 @@ static partial class Engine
             }
             finally { _zipLock.Release(); }
         }
-        return DownloadFile(path, "application/zip", $"{Products[product!].label}-{version}.zip");
+        return DownloadFile(path, "application/zip", Stamped($"{Products[product!].label}-{version}.zip"));
     }
 }

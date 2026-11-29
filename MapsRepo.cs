@@ -119,7 +119,7 @@ static partial class Engine
         var stamp = File.Exists(MapsVersionFile) ? File.GetLastWriteTimeUtc(MapsVersionFile).Ticks : 0;
         if (MapList().Count == 0) return Results.NotFound();
         var data = Generated($"maps|{stamp}|{MapsDefault()}", () => BuildMapsPackage()!);
-        return DownloadBytes(data, "application/zip", "Mappe-ATAK.zip");
+        return DownloadBytes(data, "application/zip", Stamped("Mappe-ATAK.zip"));
     }
 
     // Data package con tutte le mappe + .pref che seleziona la mappa predefinita.

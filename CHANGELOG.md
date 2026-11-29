@@ -3,6 +3,16 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.7] - 2026-11-29
+
+### Corretto
+- **Download che restavano «in attesa» su Android**: se nei Download c'è già un file con lo stesso
+  nome, Chrome prova `nome (1)`…`nome (100)` e, finiti i nomi, lascia il download in attesa per
+  sempre. Ora ogni download degli operatori ha un nome unico con data e ora
+  (es. `ATAK-Plugin-datasync-…-release_2026-11-29_132045.apk`): APK e installer, «Scarica tutto»,
+  pacchetto mappe, configurazione dell'Update Server, pacchetti di onboarding. Restano invariati
+  i nomi usati da ATAK (APK dell'Update Server, mappe XML) e dei certificati.
+
 ## [2.7.6] - 2026-11-29
 
 ### Aggiunto

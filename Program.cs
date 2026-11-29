@@ -696,7 +696,7 @@ static partial class Engine
         var r = ServeOnboardFile(section, name);
         if (raw || r is not Microsoft.AspNetCore.Http.HttpResults.PhysicalFileHttpResult pf
             || !pf.FileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return r;
-        var stamped = $"{Path.GetFileNameWithoutExtension(pf.FileName)}_{DateTime.Now:yyyy-MM-dd_HHmm}.zip";
+        var stamped = Stamped(Path.GetFileName(pf.FileName));
         if (IsAtakSection(section))
         {
             try
@@ -735,7 +735,7 @@ static partial class Engine
         var baseDir = Path.GetFullPath(LoadoutDir(product));
         var full = Path.GetFullPath(Path.Combine(baseDir, rel));
         if (!full.StartsWith(baseDir + Path.DirectorySeparatorChar) || !File.Exists(full)) return Results.NotFound();
-        return DownloadFile(full, "application/octet-stream", Path.GetFileName(full));
+        return DownloadFile(full, "application/octet-stream", Stamped(Path.GetFileName(full)));
     }
 
     // Rimuove dal Cestino (XDG Trash) eventuali copie del file (anche con suffisso .2, ecc.).
