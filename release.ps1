@@ -34,6 +34,9 @@ dotnet build -nologo -v q
 if ($LASTEXITCODE -ne 0) { throw "Build fallita: rilascio annullato." }
 
 Write-Host "==> Commit, tag $tag e push" -ForegroundColor Cyan
+# git scrive avvisi (es. LF/CRLF) su stderr: con "Stop" PowerShell 5.1 li tratterebbe come errori.
+# Da qui in poi contano solo i codici di uscita ($LASTEXITCODE).
+$ErrorActionPreference = "Continue"
 git add -A
 git commit -m "Release $tag"
 if ($LASTEXITCODE -ne 0) { throw "Commit fallito." }
