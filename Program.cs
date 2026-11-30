@@ -164,6 +164,8 @@ app.MapGet ("/api/loadout/download",(HttpContext c, string product, string versi
 app.MapGet ("/api/loadout/list",    (string product) => Results.Json(Engine.LoadoutList(product)));
 app.MapPost("/api/loadout/delete",  (LoadoutDelDto dto) => Engine.LoadoutDelete(dto));
 app.MapPost("/api/loadout/delete-version", (LoadoutVerDelDto dto) => Engine.LoadoutDeleteVersion(dto));
+app.MapPost("/api/loadout/upload", (HttpContext c, string? product, string? kind, string? version, string? name, string? overwrite)
+    => Engine.LoadoutUploadAsync(c, product, kind, version, name, overwrite));   // Uploads.cs (riservato)
 // Repository plugin per ATAK (Update Server) e mappe: pubblici, letti da ATAK.
 string[] getHead = { "GET", "HEAD" };
 app.MapMethods("/atak/{ver}/product.infz", getHead, (HttpContext c, string ver) => Engine.RepoInfzAsync(c, ver));
@@ -190,6 +192,11 @@ app.MapGet ("/api/maps",            () => Results.Json(Engine.MapsInfo()));
 app.MapPost("/api/maps/sync",       () => Engine.MapsSyncAsync());
 app.MapPost("/api/maps/default",    (TextDto dto) => Engine.SetMapsDefault(dto));
 app.MapPost("/api/tak/maps-profile", () => Engine.TakMapsProfileAsync());
+// Iconset Softair (Iconset.cs): pubblico il download, riservata la pubblicazione nel profilo
+app.MapGet ("/api/iconset",         () => Results.Json(Engine.IconsetInfo()));
+app.MapMethods("/api/iconset/zip", getHead, () => Engine.IconsetDownload());
+app.MapGet ("/api/iconset/png",     (string? f) => Engine.IconsetPng(f));
+app.MapPost("/api/tak/iconset-profile", () => Engine.TakIconsetProfileAsync());
 app.MapMethods("/maps/src/{**rel}", getHead, (string rel) => Engine.MapsSource(rel));
 app.MapMethods("/maps/pack.zip", getHead, () => Engine.MapsPackage());
 app.MapGet ("/api/qr",              (string? text) => Engine.QrPng(text));
@@ -2265,7 +2272,7 @@ static partial class Engine
     {
         "/api/credentials", "/api/seed", "/api/login", "/api/otp", "/api/installed",
         "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
-        "/api/loadout/download", "/api/loadout/delete", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/maps/default", "/api/install", "/api/restart",
+        "/api/loadout/download", "/api/loadout/delete", "/api/loadout/upload", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/maps/default", "/api/install", "/api/restart",
         "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
         "/api/tak", "/api/quit", "/api/diag",
     };
@@ -3016,6 +3023,14 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   .flist.big .frow .fname { font-size:.95rem; font-weight:600; }
   .frow .fsub { display:block; color:#7d8a97; font-size:.72rem; font-weight:400; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .vsearch { width:100%; max-width:300px; margin:0 0 .4rem; }
+  .icgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:.35rem; margin:.5rem 0; }
+  .icell { display:flex; align-items:center; gap:.5rem; font-size:.8rem; background:#12171e; border:1px solid #1c2530; border-radius:8px; padding:.3rem .45rem; }
+  .icell img { width:32px; height:32px; flex:0 0 32px; }
+  .icell small { display:block; color:#7d8a97; font-size:.7rem; }
+  .upbox .uprow { display:flex; flex-wrap:wrap; gap:.45rem; align-items:center; margin-top:.5rem; }
+  .upbox .uprow select, .upbox .uprow input { width:auto; margin:0; }
+  .upbox .uprow input.upver { max-width:150px; }
+  .upbox .uplog > div { font-size:.82rem; margin-top:.25rem; word-break:break-word; }
   details.more { margin-top:.8rem; }
   details.more > summary { cursor:pointer; color:#9aa6b2; font-size:.88rem; }
   .adminonly { border-top:1px dashed #3a4656; margin-top:1rem; padding-top:.6rem; }
@@ -4263,7 +4278,9 @@ function renderView(id){
   box.appendChild(head);
   const note=(t,c)=>{ const d=document.createElement('div'); d.className=c||'muted'; d.style.fontSize='.88rem'; d.textContent=t; box.appendChild(d); };
   if(!all.length){
-    note('Nessun file disponibile al momento.'+(canModify()?' Scaricali da tak.gov con la «Gestione download» qui sotto.':''));
+    note('Nessun file disponibile al momento.'+(canModify()?' Scaricali da tak.gov con la «Gestione download» qui sotto, oppure caricali qui.':''));
+    if(id==='atak-civ') box.appendChild(iconsetSection());
+    if(canModify()) box.appendChild(uploadPanel(id, sel||''));
     return;
   }
   const items=all.filter(i=>i.version===sel), others=all.filter(i=>!i.version);
@@ -4300,6 +4317,7 @@ function renderView(id){
   if(others.length){ const d=document.createElement('details'); d.className='more';
     const su=document.createElement('summary'); su.textContent='Altri plugin, senza versione indicata ('+others.length+')'; d.appendChild(su);
     d.appendChild(viewList(id, others, false)); box.appendChild(d); }
+  if(id==='atak-civ') box.appendChild(iconsetSection());
   // Update Server per ATAK: solo nella gestione (per gli operatori basta il pacchetto di onboarding)
   if(id==='atak-civ' && sel && canModify()) renderRepoBox(box, sel);
   if(canModify() && sel){
@@ -4310,6 +4328,102 @@ function renderView(id){
       b2.onclick=()=>deleteVersion(id, null, true); ad.appendChild(b2); }
     box.appendChild(ad);
   }
+  if(canModify()) box.appendChild(uploadPanel(id, sel||''));
+}
+
+// ---- Caricamento di nuovi pacchetti (riservato) ----
+// Il pannello è creato una volta per prodotto e riagganciato a ogni ridisegno della vista:
+// un caricamento in corso non perde avanzamento ed esito.
+const uploadPanels={};
+function uploadPanel(id, sel){
+  let w=uploadPanels[id];
+  if(w){ const v=w.querySelector('.upver'); if(!v.dataset.dirty && document.activeElement!==v) v.value=sel; return w; }
+  w=document.createElement('details'); w.className='more upbox';
+  w.innerHTML='<summary>⬆ Carica nuovi pacchetti (plugin o prodotto)</summary>'
+    +'<div class="uprow">'
+    +'<select class="upkind"><option value="plug">Plugin</option><option value="prod">Prodotto (app / installer)</option></select>'
+    +'<input class="upver" type="text" placeholder="versione X.Y.Z" title="Versione del prodotto a cui associare i file">'
+    +'<input class="upfile" type="file" multiple>'
+    +'<button class="upgo">⬆ Carica</button></div>'
+    +'<div class="muted" style="font-size:.8rem; margin-top:.35rem;">I file vanno in <code>Plugins/&lt;versione&gt;/</code> (o <code>Products/&lt;versione&gt;/</code>) '
+    +'e compaiono nell\'elenco di quella versione, nello zip «Scarica tutto» e, per gli APK di ATAK, nell\'Update Server. '
+    +'Per i plugin di ATAK, a versione vuota si usa quella richiesta dal plugin. Nessun limite di dimensione.</div>'
+    +'<div class="uplog"></div>';
+  const v=w.querySelector('.upver'); v.value=sel; v.oninput=()=>{ v.dataset.dirty='1'; };
+  const go=w.querySelector('.upgo'), inp=w.querySelector('.upfile'), log=w.querySelector('.uplog');
+  go.onclick=async ()=>{
+    const files=[...inp.files]; if(!files.length){ alert('Scegli prima uno o più file.'); return; }
+    const ver=v.value.trim();
+    if(ver && !/^\d+\.\d+\.\d+$/.test(ver)){ alert('Versione non valida: usa X.Y.Z (es. 5.8.0) oppure lasciala vuota.'); return; }
+    go.disabled=true; log.innerHTML='';
+    let ok=0;
+    for(const f of files){
+      const line=document.createElement('div'); line.className='muted'; line.textContent='⏳ '+f.name; log.appendChild(line);
+      if(await uploadOne(id, f, w.querySelector('.upkind').value, ver, line, false)) ok++;
+    }
+    go.disabled=false; inp.value='';
+    const p=PRODS.find(x=>x.id===id); if(ok && p) await loadExisting(p.pfx, id);
+  };
+  uploadPanels[id]=w; return w;
+}
+function uploadOne(id, f, kind, ver, line, overwrite){
+  return new Promise(res=>{
+    const q='api/loadout/upload?product='+encodeURIComponent(id)+'&kind='+kind+'&version='+encodeURIComponent(ver)
+           +'&name='+encodeURIComponent(f.name)+(overwrite?'&overwrite=1':'');
+    const x=new XMLHttpRequest(); x.open('POST', q); x.setRequestHeader('Content-Type','application/octet-stream');
+    x.upload.onprogress=e=>{ if(e.lengthComputable) line.textContent='⏳ '+f.name+' — '+Math.round(100*e.loaded/e.total)+'% di '+fmt(e.total); };
+    x.onload=async ()=>{
+      let j; try{ j=JSON.parse(x.responseText); }catch(e){ j={ok:false, error:'HTTP '+x.status}; }
+      if(x.status===409 && j.exists && !overwrite){
+        if(confirm(j.error+'\nVuoi sostituirlo?')) return res(await uploadOne(id, f, kind, ver, line, true));
+        line.className='muted'; line.textContent='— '+f.name+': saltato (esiste già)'; return res(false);
+      }
+      if(j.ok){ line.className=j.warn?'err':'ok';
+        line.textContent='✓ '+f.name+' → '+j.path+(j.info?' · '+j.info:'')+(j.warn?' — '+j.warn:''); }
+      else { line.className='err'; line.textContent='✗ '+f.name+': '+(j.error||('HTTP '+x.status)); }
+      res(!!j.ok);
+    };
+    x.onerror=()=>{ line.className='err'; line.textContent='✗ '+f.name+': connessione interrotta'; res(false); };
+    x.send(f);
+  });
+}
+
+// ---- Iconset Softair (scheda ATAK) ----
+let iconsetData=null, iconsetEl=null;
+function iconsetSection(){
+  if(iconsetEl){ iconsetEl.querySelector('.icadmin').classList.toggle('hidden', !canModify()); return iconsetEl; }
+  const sec=document.createElement('div'); sec.className='iconsetbox';
+  sec.innerHTML='<h3 class="prodhdr">🎯 Iconset Softair</h3>'
+    +'<div class="muted" style="font-size:.85rem;">Icone per obiettivi, navigazione e logistica. '
+    +'<b>Colore = da fare</b>, <b>grigio con ✓ = fatto</b>: nei dettagli del marker tocca l\'icona e scegli la versione «fatto». '
+    +'Arriva in automatico collegandosi al TAK Server; in alternativa scaricalo e aprilo con ATAK (Importa → file). '
+    +'Serve a tutti: chi non ha l\'iconset vede i marker condivisi con un\'icona generica.</div>'
+    +'<div class="icgrid">Caricamento…</div>'
+    +'<a class="bigdl" href="api/iconset/zip" download>⬇ Scarica l\'iconset per ATAK<small>zip · WinTAK, iTAK e TAKX lo importano allo stesso modo</small></a>'
+    +'<div class="vadmin icadmin"><button class="secondary icprof">📡 Aggiorna il profilo iconset sul TAK Server</button>'
+    +'<span class="muted icst" style="font-size:.82rem;"></span></div>';
+  sec.querySelector('.icadmin').classList.toggle('hidden', !canModify());
+  sec.querySelector('.icprof').onclick=async ()=>{
+    if(!confirm('Pubblicare l\'iconset nel profilo «TAK Updater - Iconset Softair» del TAK Server?\nVerrà inviato a ogni dispositivo che si collega.')) return;
+    const st=sec.querySelector('.icst'); st.className='muted icst'; st.textContent='Aggiornamento del profilo sul TAK Server…';
+    let j; try{ j=await (await fetch('api/tak/iconset-profile',{method:'POST'})).json(); }catch(e){ j={ok:false,error:'richiesta non riuscita'}; }
+    st.className=(j.ok?'ok':'err')+' icst'; st.textContent=j.ok ? '✓ '+j.message : 'Errore: '+(j.error||'aggiornamento non riuscito');
+  };
+  const grid=sec.querySelector('.icgrid'), small=sec.querySelector('a.bigdl small');
+  const fill=()=>{
+    if(!iconsetData || iconsetData.error){ grid.className='muted'; grid.textContent=(iconsetData&&iconsetData.error)||'Iconset non disponibile.'; return; }
+    grid.innerHTML='';
+    iconsetData.icons.forEach(i=>{
+      const c=document.createElement('div'); c.className='icell';
+      const img=document.createElement('img'); img.loading='lazy'; img.alt=''; img.src='api/iconset/png?f='+encodeURIComponent(i.file);
+      const t=document.createElement('span'); t.textContent=i.label;
+      const g=document.createElement('small'); g.textContent=i.group; t.appendChild(g);
+      c.append(img, t); grid.appendChild(c);
+    });
+    small.textContent=iconsetData.icons.length+' icone · '+fmt(iconsetData.size)+' · WinTAK, iTAK e TAKX lo importano allo stesso modo';
+  };
+  fetch('api/iconset').then(r=>r.json()).then(j=>{ iconsetData=j; fill(); }).catch(()=>{ iconsetData=null; fill(); });
+  iconsetEl=sec; return sec;
 }
 
 // ---- Indirizzi assoluti (per ATAK e per i link tak://) ----

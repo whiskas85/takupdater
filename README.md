@@ -143,6 +143,23 @@ Scheda **Mappe**: sorgenti mappa di [ATAK-Maps](https://github.com/joshuafuller/
 aggiornabili dall'ultima release (area riservata). Gli operatori le aggiungono ad ATAK con un
 tocco (`tak://com.atakmap.app/import?url=...`), col QR code o scaricando il data package `.zip`.
 
+## Iconset Softair
+
+Iconset per ATAK/WinTAK/iTAK/TAKX (obiettivi, In/Out Obj, waypoint, recon, spotmap, ingresso,
+esfiltrazione, parcheggio): **colore = da fare, grigio con ✓ = fatto**. Generato da
+`iconset/make_iconset.py` (`python iconset/make_iconset.py`) e incluso nell'app come risorsa.
+Scheda **ATAK**: anteprima e download per tutti; da sbloccato, «📡 Aggiorna il profilo iconset sul
+TAK Server» lo pubblica nel Device Profile `TAK Updater - Iconset Softair` (tipo *Connection*,
+tutti i gruppi), che il server invia a ogni dispositivo al collegamento.
+L'UID dell'iconset è fisso: i marker condivisi puntano a `<UID>/<gruppo>/<file>.png`.
+
+## Caricamento di pacchetti
+
+Da sbloccato, in fondo alle schede ATAK/WinTAK/TAKX: «⬆ Carica nuovi pacchetti». I file finiscono
+in `<prodotto>/Plugins/<versione>/` (o `Products/<versione>/`), senza limite di dimensione; per i
+plugin di ATAK la versione, se lasciata vuota, si ricava dal plugin (`plugin-api`). Gli APK di
+ATAK caricati compaiono anche nell'Update Server.
+
 ## Certificato HTTPS
 
 Il certificato del server è firmato dalla CA privata del TAK Updater (`~/.takupdater/ca.pfx`).

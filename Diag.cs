@@ -26,7 +26,7 @@ static class DiagLog
     public static bool IsDownloadPath(string p) =>
         p.StartsWith("/api/onboard/file") || p.StartsWith("/api/loadout/file") || p.StartsWith("/api/loadout/zip")
         || p.StartsWith("/maps/") || p.StartsWith("/atak/") || p.StartsWith("/api/atakrepo/config.zip")
-        || p.StartsWith("/api/ca.crt") || p.StartsWith("/api/ca-truststore.p12");
+        || p.StartsWith("/api/ca.crt") || p.StartsWith("/api/iconset/zip") || p.StartsWith("/api/ca-truststore.p12");
 
     static string Short(string? ua)
     {

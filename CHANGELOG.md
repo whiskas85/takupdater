@@ -3,6 +3,21 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.8.0] - 2026-11-30
+
+### Aggiunto
+- **Iconset Softair** nella scheda ATAK: obiettivi, In Obj, Out Obj, waypoint, recon e spotmap in
+  versione «da fare» (colore) e «fatto» (grigio con ✓), più ingresso, esfiltrazione,
+  ingresso/esfiltrazione e parcheggio. Anteprima delle icone e download per tutti.
+- Da sbloccato: «📡 Aggiorna il profilo iconset sul TAK Server» crea/aggiorna il Device Profile
+  «TAK Updater - Iconset Softair», così ogni dispositivo che si collega riceve l'iconset.
+- Da sbloccato: **caricamento di nuovi pacchetti** (plugin o prodotto) nelle schede ATAK, WinTAK e
+  TAKX, con avanzamento, scelta della versione e conferma prima di sostituire un file esistente.
+  Nessun limite di dimensione; per i plugin di ATAK la versione si ricava dal plugin stesso.
+
+### Modificato
+- La pubblicazione dei Device Profile sul TAK Server (mappe, iconset) usa una procedura comune.
+
 ## [2.7.12] - 2026-11-30
 
 ### Modificato

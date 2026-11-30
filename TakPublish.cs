@@ -268,19 +268,43 @@ static partial class Engine
         if (maps.Count == 0) return Results.Json(new { ok = false, error = "Nessuna mappa: aggiornale prima da GitHub." });
         var def = MapsDefault();
         var defMap = maps.FirstOrDefault(m => m.Name.Equals(def, StringComparison.OrdinalIgnoreCase));
-        var p = "/Marti/api/device/profile/" + Uri.EscapeDataString(MapsProfileName);
+        var uploads = new List<(string name, byte[] data)>();
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in maps)
+        {
+            var fn = Path.GetFileName(m.Rel);
+            if (!used.Add(fn)) { fn = m.Group + "_" + fn; used.Add(fn); }
+            uploads.Add((fn, File.ReadAllBytes(Path.Combine(MapsDir, m.Rel))));
+        }
+        if (defMap is not null) uploads.Add(("takupdater-mappa-predefinita.pref", DefaultMapPref(defMap.Name)));
+
+        var (ok, errors, fatal) = await TakProfilePushAsync(MapsProfileName, uploads);
+        if (fatal is not null) return Results.Json(new { ok = false, error = fatal });
+        var msg = $"Profilo «{MapsProfileName}» aggiornato: {ok - (defMap is null ? 0 : 1)} mappe"
+                + (defMap is null ? $" (mappa predefinita «{def}» non trovata tra le mappe)" : $", predefinita «{defMap.Name}»")
+                + ". Verrà inviato ai dispositivi al prossimo collegamento.";
+        return Results.Json(new { ok = errors.Count == 0, message = msg, error = errors.Count > 0 ? string.Join("; ", errors.Take(5)) : null });
+    }
+
+    // Crea/aggiorna sul TAK Server un Device Profile di tipo "Connection" (attivo, tutti i gruppi)
+    // e ne sostituisce i file: il server li invia come data package ai dispositivi che si collegano.
+    // Ritorna i file caricati, gli errori per file e l'eventuale errore bloccante.
+    static async Task<(int ok, List<string> errors, string? fatal)> TakProfilePushAsync(string profile, List<(string name, byte[] data)> uploads)
+    {
+        var p = "/Marti/api/device/profile/" + Uri.EscapeDataString(profile);
+        var errors = new List<string>();
         try
         {
             // 1) crea il profilo (se esiste già il server risponde 200)
             using (var cr = await TakHttp.SendAsync(TakReq(HttpMethod.Post, p)))
                 if (!cr.IsSuccessStatusCode)
-                    return Results.Json(new { ok = false, error = "TAK Server, creazione profilo: " + TakHttpErr(cr, await cr.Content.ReadAsStringAsync()) });
+                    return (0, errors, "TAK Server, creazione profilo: " + TakHttpErr(cr, await cr.Content.ReadAsStringAsync()));
 
             // 2) tipo "Connection", attivo, per tutti i gruppi
             using (var doc = await TakJsonAsync(HttpMethod.Get, p))
             {
                 if (doc is null || !doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
-                    return Results.Json(new { ok = false, error = "TAK Server: profilo non leggibile dopo la creazione." });
+                    return (0, errors, "TAK Server: profilo non leggibile dopo la creazione.");
                 var node = System.Text.Json.Nodes.JsonNode.Parse(data.GetRawText())!.AsObject();
                 node["type"] = "Connection";
                 node["active"] = true;
@@ -291,7 +315,7 @@ static partial class Engine
                 put.Content = new StringContent(node.ToJsonString(), Encoding.UTF8, "application/json");
                 using var ur = await TakHttp.SendAsync(put);
                 if (!ur.IsSuccessStatusCode)
-                    return Results.Json(new { ok = false, error = "TAK Server, aggiornamento profilo: " + TakHttpErr(ur, await ur.Content.ReadAsStringAsync()) });
+                    return (0, errors, "TAK Server, aggiornamento profilo: " + TakHttpErr(ur, await ur.Content.ReadAsStringAsync()));
             }
 
             // 3) sostituisce i file del profilo
@@ -301,17 +325,7 @@ static partial class Engine
                         if (f.TryGetProperty("id", out var id))
                             using (await TakHttp.SendAsync(TakReq(HttpMethod.Delete, $"{p}/file/{id.GetRawText().Trim('"')}"))) { }
 
-            var uploads = new List<(string name, byte[] data)>();
-            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var m in maps)
-            {
-                var fn = Path.GetFileName(m.Rel);
-                if (!used.Add(fn)) { fn = m.Group + "_" + fn; used.Add(fn); }
-                uploads.Add((fn, File.ReadAllBytes(Path.Combine(MapsDir, m.Rel))));
-            }
-            if (defMap is not null) uploads.Add(("takupdater-mappa-predefinita.pref", DefaultMapPref(defMap.Name)));
-
-            int ok = 0; var errors = new List<string>();
+            int ok = 0;
             foreach (var (name, data) in uploads)
             {
                 var req = TakReq(HttpMethod.Put, $"{p}/file?filename={Uri.EscapeDataString(name)}");
@@ -320,12 +334,9 @@ static partial class Engine
                 using var r = await TakHttp.SendAsync(req);
                 if (r.IsSuccessStatusCode) ok++; else errors.Add($"{name}: HTTP {(int)r.StatusCode}");
             }
-            var msg = $"Profilo «{MapsProfileName}» aggiornato: {ok - (defMap is null ? 0 : 1)} mappe"
-                    + (defMap is null ? $" (mappa predefinita «{def}» non trovata tra le mappe)" : $", predefinita «{defMap.Name}»")
-                    + ". Verrà inviato ai dispositivi al prossimo collegamento.";
-            return Results.Json(new { ok = errors.Count == 0, message = msg, error = errors.Count > 0 ? string.Join("; ", errors.Take(5)) : null });
+            return (ok, errors, null);
         }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = TakErr(ex) }); }
+        catch (Exception ex) { return (0, errors, TakErr(ex)); }
     }
 
     // POST /api/tak/publish {what:"maps"|"config", version?}  (riservato)
