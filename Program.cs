@@ -2989,11 +2989,20 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   .flist > div { padding:.3rem .6rem; border-bottom:1px solid #1c2530; font-size:.85rem; }
   .flist > div:last-child { border-bottom:0; }
   .flist > div:nth-child(even) { background:#12171e; }
-  .frow { display:grid; grid-template-columns:1fr 84px 30px 30px; align-items:center; gap:.4rem; }
+  .frow { display:grid; grid-template-columns:1fr 84px 46px 46px; align-items:center; gap:.4rem; }
+  .frow .fname.withicon { display:flex; align-items:center; gap:.55rem; }
+  .frow .fname.withicon > span.ftxt { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  .frow .ficon { width:30px; height:30px; flex:0 0 30px; border-radius:6px; object-fit:contain; }
+  .flist.big .frow .ficon { width:38px; height:38px; flex-basis:38px; }
   .frow .fname { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#cfe2ff; text-decoration:none; }
   .frow .fname:hover { text-decoration:underline; }
   .frow .sz { text-align:right; color:#9aa6b2; font-size:.78rem; }
-  .frow .iconbtn { margin:0; text-align:center; }
+  .frow .iconbtn { margin:0; text-align:center; width:42px; height:36px; font-size:1.15rem; border-radius:8px; padding:0;
+                   display:inline-flex; align-items:center; justify-content:center; }
+  .frow .iconbtn.dl { background:#1f6feb; color:#fff; font-size:1.3rem; }
+  .frow .iconbtn.dl:hover { background:#388bfd; color:#fff; }
+  .frow .iconbtn:not(.dl) { border:1px solid #4a2a2a; }
+  @media (max-width:600px){ .frow { grid-template-columns:1fr 62px 46px 46px; } .flist > div { padding:.45rem .5rem; } }
   .prodsearch { width:100%; max-width:340px; margin:.4rem 0 .2rem; }
   .prodtools { display:flex; gap:.4rem; align-items:center; flex-wrap:wrap; }
   .vhead { display:flex; align-items:center; gap:.7rem; flex-wrap:wrap; margin-bottom:.3rem; }
@@ -4096,9 +4105,17 @@ function fileListInto(el, product, items){
   items.forEach(it=>{
     const url='api/loadout/file?product='+encodeURIComponent(product)+'&name='+encodeURIComponent(it.rel);
     const div=document.createElement('div'); div.className='frow';
-    const a=document.createElement('a'); a.className='fname'; a.textContent=(it.label||it.rel); a.href=url;
+    const a=document.createElement('a'); a.className='fname'; a.href=url;
     a.setAttribute('download',''); a.title='Scarica '+it.rel;
-    if(it.sub){ const sp=document.createElement('span'); sp.className='fsub'; sp.textContent=it.sub; a.appendChild(sp); }
+    let txt=a;
+    if(it.icon){   // icona dell'APK (letta dal repository ATAK)
+      a.classList.add('withicon');
+      const img=document.createElement('img'); img.className='ficon'; img.loading='lazy'; img.alt=''; img.src=it.icon;
+      img.onerror=()=>img.remove();
+      txt=document.createElement('span'); txt.className='ftxt'; a.append(img, txt);
+    }
+    txt.appendChild(document.createTextNode(it.label||it.rel));
+    if(it.sub){ const sp=document.createElement('span'); sp.className='fsub'; sp.textContent=it.sub; txt.appendChild(sp); }
     const sz=document.createElement('span'); sz.className='sz'; sz.textContent=fmt(it.size);
     const dlb=document.createElement('button'); dlb.className='iconbtn dl'; dlb.textContent='⬇'; dlb.title='Scarica';
     dlb.onclick=()=>{ const x=document.createElement('a'); x.href=url; x.download=''; document.body.appendChild(x); x.click(); x.remove(); };
@@ -4213,15 +4230,26 @@ function prettyFile(it){
   return {t:base, s:dir};
 }
 function viewList(id, arr, big){
-  const items=arr.map(i=>{ const p=prettyFile(i); return {rel:i.rel, label:p.t, sub:p.s, size:i.size}; })
+  const icons=repoIcons[id+'|'+(viewSel[id]||'')]||{};
+  const items=arr.map(i=>{ const p=prettyFile(i); return {rel:i.rel, label:p.t, sub:p.s, size:i.size, icon:icons[i.name.split('/').pop()]}; })
                  .sort((a,b)=>a.label.localeCompare(b.label,undefined,{sensitivity:'base'}));
   const el=document.createElement('div'); fileListInto(el, id, items); if(big) el.classList.add('big'); return el;
+}
+// Icone degli APK di ATAK: nome file -> icona, dal repository (Update Server) della versione.
+const repoIcons={}, repoIconsLoading={};
+function loadRepoIcons(id, ver){
+  const k=id+'|'+ver; if(repoIcons[k] || repoIconsLoading[k]) return; repoIconsLoading[k]=1;
+  fetch('api/atakrepo?version='+encodeURIComponent(ver)).then(r=>r.json()).then(j=>{
+    const m={}; (j.items||[]).forEach(i=>{ m[i.file]='api/atakrepo/icon?version='+encodeURIComponent(j.version)+'&pkg='+encodeURIComponent(i.package); });
+    repoIcons[k]=m; renderView(id);
+  }).catch(()=>{ repoIcons[k]={}; });
 }
 function renderView(id){
   const p=PRODS.find(x=>x.id===id), box=$(p.pfx+'View'); if(!box) return;
   const all=prodItems(id), vers=prodVersions(id), latest=vers[0];
   if(!viewSel[id] || !vers.includes(viewSel[id])) viewSel[id]=latest;
   const sel=viewSel[id];
+  if(id==='atak-civ' && sel) loadRepoIcons(id, sel);
   box.innerHTML=''; box.className='';
   const head=document.createElement('div'); head.className='vhead';
   const h=document.createElement('h2'); h.textContent=p.label; head.appendChild(h);
@@ -4272,7 +4300,8 @@ function renderView(id){
   if(others.length){ const d=document.createElement('details'); d.className='more';
     const su=document.createElement('summary'); su.textContent='Altri plugin, senza versione indicata ('+others.length+')'; d.appendChild(su);
     d.appendChild(viewList(id, others, false)); box.appendChild(d); }
-  if(id==='atak-civ' && sel) renderRepoBox(box, sel);
+  // Update Server per ATAK: solo nella gestione (per gli operatori basta il pacchetto di onboarding)
+  if(id==='atak-civ' && sel && canModify()) renderRepoBox(box, sel);
   if(canModify() && sel){
     const ad=document.createElement('div'); ad.className='vadmin';
     const b1=document.createElement('button'); b1.className='stop'; b1.textContent='🗑 Elimina la versione '+sel;

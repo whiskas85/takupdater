@@ -117,6 +117,9 @@ static partial class Engine
     // vecchie: con un nome legato al contenuto non riusa file vecchi o rovinati da tentativi falliti.
     static string RepoApkName(ApkEntry e) => Path.GetFileNameWithoutExtension(e.FileName) + "-" + e.Sha256[..8] + ".apk";
 
+    // ATAK stesso dichiara "plugin-api" nel manifest ma è un'app, non un plugin.
+    static bool IsAtakCore(string pkg) => Regex.IsMatch(pkg, @"^com\.atakmap\.app(\.[a-z]+)?$");
+
     static string InfClean(string? s) => Regex.Replace((s ?? "").Replace(',', ' '), @"\s+", " ").Trim();
     static string IconName(ApkEntry e) => "icons/" + Regex.Replace(e.Package, @"[^A-Za-z0-9._-]", "_") + ".png";
 
@@ -131,8 +134,7 @@ static partial class Engine
           .Append("os requirement, tak prereq (e.g. plugin-api), apk size\n");
         foreach (var e in items)
         {
-            // ATAK stesso dichiara "plugin-api" nel manifest ma è un'app, non un plugin.
-            var isCore = Regex.IsMatch(e.Package, @"^com\.atakmap\.app(\.[a-z]+)?$");
+            var isCore = IsAtakCore(e.Package);
             var type = e.PluginApi is null || isCore ? "app" : "plugin";
             var desc = $"{e.Label} {e.VersionName}" + (e.PluginApi is null ? "" : $" — ATAK {ver}") + " (TAK Updater)";
             sb.Append(string.Join(",", new[]
@@ -249,7 +251,7 @@ static partial class Engine
             items = items.Select(e => new
             {
                 package = e.Package, label = e.Label, versionName = e.VersionName, versionCode = e.VersionCode,
-                type = e.PluginApi is null ? "app" : "plugin", pluginApi = e.PluginApi, file = e.FileName,
+                type = e.PluginApi is null || IsAtakCore(e.Package) ? "app" : "plugin", pluginApi = e.PluginApi, file = e.FileName,
                 size = e.Size, hasIcon = e.IconB64 is not null,
             }),
         });

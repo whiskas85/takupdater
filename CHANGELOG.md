@@ -3,6 +3,19 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.7.12] - 2026-11-30
+
+### Modificato
+- Scheda ATAK: le icone di ATAK e dei plugin compaiono direttamente nell'elenco dei download.
+- La sezione «Installa e aggiorna i plugin direttamente da ATAK» (configurazione dell'Update Server,
+  QR, pubblicazione sul TAK Server) è visibile solo a sito sbloccato: per gli operatori la
+  configurazione arriva con il pacchetto di onboarding.
+- Pulsanti di download più grandi (blu, adatti al tocco) in tutti gli elenchi: prodotti, plugin,
+  onboarding e mappe.
+
+### Corretto
+- Il riepilogo del repository conta ATAK come app e non come plugin.
+
 ## [2.7.11] - 2026-11-29
 
 ### Corretto
