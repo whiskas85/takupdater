@@ -3,6 +3,17 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.9.0] - 2026-12-01
+
+### Aggiunto
+- Nuova scheda **TAK Tracker**: gli operatori scaricano l'APK per Android (e la guida utente, quando
+  tak.gov la pubblica); da sbloccato, «Gestione download TAK Tracker» cerca le versioni su tak.gov e
+  scarica i file con verifica SHA256. Funzionano anche eliminazione e caricamento di pacchetti.
+
+### Modificato
+- I download diretti da tak.gov (TAKX, TAK Tracker) usano una procedura comune; i file senza versione
+  nel nome (es. la guida PDF) vengono associati alla versione da cui sono stati scaricati.
+
 ## [2.8.2] - 2026-12-01
 
 ### Corretto

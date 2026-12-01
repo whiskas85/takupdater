@@ -205,9 +205,10 @@ app.MapMethods("/api/loadout/file", getHead, (string product, string name) => En
 app.MapGet ("/api/version",         () => Results.Json(Engine.AppVersionInfo()));
 app.MapGet ("/api/update/check",    (bool? force) => Engine.UpdateCheckAsync(force == true));
 app.MapGet ("/api/update/install",  (HttpContext c) => Engine.UpdateInstallSseAsync(c));
-app.MapGet ("/api/takx/versions",    () => Engine.TakxVersionsAsync());
-app.MapGet ("/api/takx/files",       (string? version) => Engine.TakxFilesAsync(version));
-app.MapGet ("/api/takx/download",    (HttpContext c, string? version, string? file) => Engine.TakxDownloadSseAsync(c, version, file));
+// Prodotti a download diretto (TAKX, TAK Tracker): ?product=takx-civ (predefinito) | tak-tracker
+app.MapGet ("/api/takx/versions",    (string? product) => Engine.TakxVersionsAsync(product));
+app.MapGet ("/api/takx/files",       (string? product, string? version) => Engine.TakxFilesAsync(product, version));
+app.MapGet ("/api/takx/download",    (HttpContext c, string? product, string? version, string? file) => Engine.TakxDownloadSseAsync(c, product, version, file));
 app.MapGet ("/api/dldir",           () => Results.Json(Engine.GetDlDir()));
 app.MapPost("/api/dldir",           (TextDto dto) => Engine.SetDlDir(dto));
 app.MapGet ("/api/browse",          (string? path) => Results.Json(Engine.Browse(path)));
@@ -814,6 +815,7 @@ static partial class Engine
         ["atak-civ"]   = ("ATAK",   "ATAK-CIV"),
         ["wintak-civ"] = ("WINTAK", "WinTAK-CIV"),
         ["takx-civ"]   = ("TAKX",   "TAKX-CIV"),    // niente loadout: installer diretti (vedi sezione TAKX)
+        ["tak-tracker"] = ("TAKTRACKER", "TAK Tracker"),   // idem: APK diretto da /products/tak-tracker
     };
     static bool ValidProduct(string? p) => p is not null && Products.ContainsKey(p);
 
@@ -1145,7 +1147,7 @@ static partial class Engine
         if ((m = Regex.Match(dir, @"(?:^|[_\-/ ])(\d+\.\d+\.\d+)(?=[_\-/ ]|$)")).Success) return m.Groups[1].Value;
         var civ = Regex.Matches(name, @"(\d+\.\d+\.\d+)(?:\.\d+)?-civ", RegexOptions.IgnoreCase);
         if (civ.Count > 0) return civ[^1].Groups[1].Value;
-        if ((m = Regex.Match(name, @"^(?:ATAK|WinTAK|TAKX)[-_](?:CIV[-_])?(\d+\.\d+\.\d+)", RegexOptions.IgnoreCase)).Success) return m.Groups[1].Value;
+        if ((m = Regex.Match(name, @"^(?:ATAK|WinTAK|TAKX|TakTracker)[-_](?:CIV[-_])?(\d+\.\d+\.\d+)", RegexOptions.IgnoreCase)).Success) return m.Groups[1].Value;
         if ((m = Regex.Match(name, @"(\d+\.\d+\.\d+)(?:\.\d+)?\.(?:wpk|exe|msi|sh|zip|jar)$", RegexOptions.IgnoreCase)).Success) return m.Groups[1].Value;
         if (isProduct && (m = Regex.Match(name, @"[_\-](\d+\.\d+\.\d+)[_\-.]")).Success) return m.Groups[1].Value;
         return null;
@@ -1197,50 +1199,77 @@ static partial class Engine
                                   error = errors.Count > 0 ? string.Join("; ", errors.Take(5)) : null });
     }
 
-    // ── TAKX-CIV: installer per versione (download diretti, niente loadout) ─────────
-    // La pagina /products/takx-civ?product_version=<id> espone i file come link
-    // active_storage: installer (a.resource-file-button, con piattaforma e SHA256)
-    // e risorse sviluppatore (javadoc, Offline SDK). Installer → TAKX/Products, resto → TAKX/SDK.
+    // ── Prodotti a download diretto (TAKX-CIV, TAK Tracker): file per versione, niente loadout ──
+    // La pagina /products/<prodotto>?product_version=<id> espone i file come link
+    // active_storage: installer (a.resource-file-button, con piattaforma e SHA256; o per
+    // estensione: .exe .msi .sh .apk …) e risorse sviluppatore (javadoc, Offline SDK).
+    // Installer → <PRODOTTO>/Products, resto → <PRODOTTO>/SDK.
+    // Se la pagina non elenca versioni si usa la versione "latest" = pagina senza product_version.
     const string TAKX = "takx-civ";
+    static readonly string[] DirectProducts = { TAKX, "tak-tracker" };
     record TakxFile(string Name, string Url, string Platform, string Size, string? Sha256, string Kind);
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<TakxFile>> _takxCache = new(StringComparer.OrdinalIgnoreCase);
 
-    static string TakxDir(string kind) => Path.Combine(LoadoutDir(TAKX), kind == "installer" ? "Products" : "SDK");
+    static string? DirectProduct(string? p) =>
+        string.IsNullOrEmpty(p) ? TAKX : DirectProducts.FirstOrDefault(x => x.Equals(p, StringComparison.OrdinalIgnoreCase));
+    // Percorso locale di un file: se il nome non contiene la versione (es. "TAK_Tracker_User_Guide.pdf")
+    // va in una sottocartella con la versione (dall'id "tak-tracker-8-1-0" → 8.1.0), così la vista
+    // operatori lo associa alla versione giusta.
+    static string TakxRel(string ver, TakxFile f)
+    {
+        var sub = f.Kind == "installer" ? "Products" : "SDK";
+        var m = Regex.Match(ver, @"(\d+)-(\d+)-(\d+)$");
+        return HostVersion(f.Name, true) is null && m.Success
+            ? $"{sub}/{m.Groups[1].Value}.{m.Groups[2].Value}.{m.Groups[3].Value}/{f.Name}"
+            : $"{sub}/{f.Name}";
+    }
     static string CleanText(string? s) => Regex.Replace(HtmlEntity.DeEntitize(s ?? ""), @"\s+", " ").Trim();
 
-    public static async Task<IResult> TakxVersionsAsync()
+    public static async Task<IResult> TakxVersionsAsync(string? product)
     {
+        if (DirectProduct(product) is not { } prod) return Results.Json(new { error = "Prodotto non valido." });
+        var label = Products[prod].label;
         await EnsureAuthAsync();
         if (!_loggedIn) return Results.Json(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda Accesso." });
         try
         {
-            var url  = $"{BASE_URL}/products/{TAKX}";
+            var url  = $"{BASE_URL}/products/{prod}";
             var resp = await HttpProduct.GetAsync(url);
-            if (!resp.IsSuccessStatusCode) return Results.Json(new { error = HttpDiag("TAKX", resp, url) });
+            if (!resp.IsSuccessStatusCode) return Results.Json(new { error = HttpDiag(label, resp, url) });
             var doc = new HtmlDocument(); doc.LoadHtml(await resp.Content.ReadAsStringAsync());
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var versions = new List<object>();
-            void Add(string id, string label)
+            void Add(string id, string text)
             {
                 if (!Regex.IsMatch(id, @"^[a-z0-9.\-]+$", RegexOptions.IgnoreCase) || !seen.Add(id)) return;
-                versions.Add(new { id, label = label.Length > 0 ? label : PrettyLoadout(TAKX, id) });
+                versions.Add(new { id, label = text.Length > 0 ? text : PrettyLoadout(prod, id) });
             }
             foreach (var o in doc.DocumentNode.SelectNodes("//select[@id='productVersionSelect']/option") ?? Enumerable.Empty<HtmlNode>())
                 Add(o.GetAttributeValue("value", ""), CleanText(o.InnerText));
             // Fallback: menu a tendina della barra in alto (data-value="takx-civ-5-8-0").
             foreach (var a in doc.DocumentNode.SelectNodes("//a[@data-value]") ?? Enumerable.Empty<HtmlNode>())
-                Add(a.GetAttributeValue("data-value", ""), "TAKX-CIV " + CleanText(a.InnerText));
+            {
+                var dv = a.GetAttributeValue("data-value", "");
+                if (dv.StartsWith(prod + "-", StringComparison.OrdinalIgnoreCase)) Add(dv, label + " " + CleanText(a.InnerText));
+            }
+            foreach (var a in doc.DocumentNode.SelectNodes("//a[@href]") ?? Enumerable.Empty<HtmlNode>())
+            {
+                var m = Regex.Match(HtmlEntity.DeEntitize(a.GetAttributeValue("href", "")), $@"/products/{Regex.Escape(prod)}\?(?:.*&)?product_version=([a-z0-9.\-]+)", RegexOptions.IgnoreCase);
+                if (m.Success) Add(m.Groups[1].Value, "");
+            }
+            // Nessuna versione elencata (prodotto con una sola versione): la pagina stessa.
+            if (versions.Count == 0) versions.Add(new { id = "latest", label = label + " (versione attuale su tak.gov)" });
             return Results.Json(new { versions });
         }
         catch (Exception ex) { return Results.Json(new { error = ErrDetail(ex) }); }
     }
 
-    static async Task<(List<TakxFile>? files, string? error)> FetchTakxFilesAsync(string ver)
+    static async Task<(List<TakxFile>? files, string? error)> FetchTakxFilesAsync(string prod, string ver)
     {
-        var url  = $"{BASE_URL}/products/{TAKX}?product_version={ver}";
+        var url  = ver == "latest" ? $"{BASE_URL}/products/{prod}" : $"{BASE_URL}/products/{prod}?product_version={ver}";
         var resp = await HttpProduct.GetAsync(url);
-        if (!resp.IsSuccessStatusCode) return (null, HttpDiag("TAKX", resp, url));
+        if (!resp.IsSuccessStatusCode) return (null, HttpDiag(Products[prod].label, resp, url));
         var doc = new HtmlDocument(); doc.LoadHtml(await resp.Content.ReadAsStringAsync());
 
         var list = new List<TakxFile>();
@@ -1254,16 +1283,19 @@ static partial class Engine
             if (Regex.IsMatch(fn, @"\.(jpe?g|png|gif|svg|webp)$", RegexOptions.IgnoreCase)) continue;
             if (!seen.Add(fn)) continue;
 
-            var installer = a.GetAttributeValue("class", "").Contains("resource-file-button");
+            var installer = a.GetAttributeValue("class", "").Contains("resource-file-button")
+                            || Regex.IsMatch(fn, @"\.(apk|exe|msi|sh|dmg|pkg|deb|rpm|appimage)$", RegexOptions.IgnoreCase);
             // Contenitore del file: per gli installer il genitore (anchor + riga checksum),
             // per le risorse sviluppatore il riquadro due livelli sopra (nome + dimensione).
             var box = installer ? a.ParentNode : a.ParentNode?.ParentNode;
 
             var platform = installer ? CleanText(a.SelectSingleNode(".//strong")?.InnerText) : "";
             if (platform.Length == 0)
-                platform = fn.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || fn.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ? "Windows"
+                platform = fn.EndsWith(".apk", StringComparison.OrdinalIgnoreCase) ? "Android"
+                         : fn.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || fn.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ? "Windows"
                          : Regex.IsMatch(fn, @"\.(sh|deb|rpm|run)$", RegexOptions.IgnoreCase) ? "Linux"
                          : Regex.IsMatch(fn, @"\.(dmg|pkg)$", RegexOptions.IgnoreCase) ? "macOS"
+                         : fn.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? "Documentazione"
                          : installer ? "" : "Sviluppatori";
 
             var small = CleanText((box ?? a).SelectSingleNode(".//small")?.InnerText);
@@ -1280,30 +1312,32 @@ static partial class Engine
             list.Add(new TakxFile(fn, href.StartsWith("http") ? href : $"{BASE_URL}{href}",
                                   platform, size, sha, installer ? "installer" : "sdk"));
         }
-        _takxCache[ver] = list;
+        _takxCache[prod + "|" + ver] = list;
         return (list, null);
     }
 
-    public static async Task<IResult> TakxFilesAsync(string? version)
+    public static async Task<IResult> TakxFilesAsync(string? product, string? version)
     {
+        if (DirectProduct(product) is not { } prod) return Results.Json(new { error = "Prodotto non valido." });
         var ver = Regex.IsMatch(version ?? "", @"^[a-z0-9.\-]+$", RegexOptions.IgnoreCase) ? version! : "";
         if (ver.Length == 0) return Results.Json(new { error = "Versione non valida." });
         await EnsureAuthAsync();
         if (!_loggedIn) return Results.Json(new { error = "Accesso richiesto: configura credenziali (e seed) nella scheda Accesso." });
         try
         {
-            var (files, err) = await FetchTakxFilesAsync(ver);
+            var (files, err) = await FetchTakxFilesAsync(prod, ver);
             if (err is not null) return Results.Json(new { error = err });
             var hostPlatform = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsLinux() ? "Linux" : OperatingSystem.IsMacOS() ? "macOS" : "";
             return Results.Json(new
             {
                 files = files!.Select(f =>
                 {
-                    var fi = new FileInfo(Path.Combine(TakxDir(f.Kind), f.Name));
+                    var rel = TakxRel(ver, f);
+                    var fi  = new FileInfo(Path.Combine(LoadoutDir(prod), rel));
                     return new
                     {
                         name = f.Name, platform = f.Platform, size = f.Size, sha256 = f.Sha256, kind = f.Kind,
-                        rel        = (f.Kind == "installer" ? "Products/" : "SDK/") + f.Name,
+                        rel,
                         downloaded = fi.Exists, localSize = fi.Exists ? fi.Length : 0,
                         host       = f.Platform.Equals(hostPlatform, StringComparison.OrdinalIgnoreCase),
                     };
@@ -1315,10 +1349,11 @@ static partial class Engine
         catch (Exception ex) { return Results.Json(new { error = ErrDetail(ex) }); }
     }
 
-    // Scarica un file TAKX (installer o risorsa) con avanzamento SSE e verifica SHA256.
-    public static async Task TakxDownloadSseAsync(HttpContext ctx, string? version, string? file)
+    // Scarica un file (installer o risorsa) di un prodotto diretto con avanzamento SSE e verifica SHA256.
+    public static async Task TakxDownloadSseAsync(HttpContext ctx, string? product, string? version, string? file)
     {
         var send = BeginSse(ctx);
+        if (DirectProduct(product) is not { } prod) { await send(new { error = "Prodotto non valido." }); return; }
         var ver = Regex.IsMatch(version ?? "", @"^[a-z0-9.\-]+$", RegexOptions.IgnoreCase) ? version! : "";
         if (ver.Length == 0) { await send(new { error = "Versione non valida." }); return; }
         await EnsureAuthAsync();
@@ -1328,23 +1363,22 @@ static partial class Engine
         var token = ctx.RequestAborted;   // si attiva se il client preme Stop
         try
         {
-            if (!_takxCache.TryGetValue(ver, out var files))
+            if (!_takxCache.TryGetValue(prod + "|" + ver, out var files))
             {
-                (files, var err) = await FetchTakxFilesAsync(ver);
+                (files, var err) = await FetchTakxFilesAsync(prod, ver);
                 if (err is not null) { await send(new { error = err }); return; }
             }
             // Solo file elencati da tak.gov per quella versione (niente URL arbitrari).
             var f = files!.FirstOrDefault(x => x.Name == file);
             if (f is null) { await send(new { error = "File non presente per questa versione." }); return; }
 
-            var dir = TakxDir(f.Kind);
-            Directory.CreateDirectory(dir);
-            var dest = Path.Combine(dir, f.Name);
+            var dest = Path.GetFullPath(Path.Combine(LoadoutDir(prod), TakxRel(ver, f)));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             part = dest + ".part";
             await send(new { line = $"Scarico {f.Name}" + (f.Sha256 is null ? "" : " (verifica SHA256)") });
 
             using var resp = await HttpProduct.GetAsync(f.Url, HttpCompletionOption.ResponseHeadersRead, token);
-            if (!resp.IsSuccessStatusCode) { await send(new { error = HttpDiag("Download TAKX", resp, f.Url) }); return; }
+            if (!resp.IsSuccessStatusCode) { await send(new { error = HttpDiag("Download " + Products[prod].label, resp, f.Url) }); return; }
             var ct = resp.Content.Headers.ContentType?.MediaType ?? "";
             if (ct.Contains("html")) { await send(new { error = $"tak.gov ha risposto HTML ({ct}) invece del file: sessione scaduta?" }); return; }
 
@@ -3089,6 +3123,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
     <button class="navbtn" data-page="Atak">ATAK-CIV</button>
     <button class="navbtn" data-page="Wintak">WinTAK</button>
     <button class="navbtn" data-page="Takx">TAKX</button>
+    <button class="navbtn" data-page="Tracker">TAK Tracker</button>
     <button class="navbtn" data-page="Maps">Mappe</button>
     <button class="navbtn" data-page="TakLogin">Login TAK</button>
     <button class="navbtn" data-page="Onboard">ATAK Onboarding</button>
@@ -3157,7 +3192,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
     <h2>🔒 Protezione sito <span class="pill" id="protectStatus">—</span></h2>
     <div class="muted" style="font-size:.85rem;">
       Protegge l'area riservata (<b>Accesso</b>, <b>TAK Server</b>, <b>Login TAK</b> e la gestione dei download).
-      Le schede <b>ATAK-CIV</b>, <b>WinTAK</b>, <b>TAKX</b> (download per gli operatori) e <b>ATAK Onboarding</b> restano libere per tutti.
+      Le schede <b>ATAK-CIV</b>, <b>WinTAK</b>, <b>TAKX</b>, <b>TAK Tracker</b> (download per gli operatori) e <b>ATAK Onboarding</b> restano libere per tutti.
       Lo sblocco avviene con il pulsante <b>🔒</b> in alto a destra.
     </div>
     <label>Password di protezione <span class="muted" id="protectPwHint"></span></label>
@@ -3379,6 +3414,32 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <button id="takxStop" class="stop hidden">■ Stop</button>
       <div id="takxFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
       <div id="takxDone" class="muted" style="margin-top:.4rem;"></div>
+    </div>
+    </div>
+  </div>
+
+  <!-- PAGINA TAK TRACKER: vista operatori + gestione (se sbloccato) -->
+  <div id="pageTracker" style="display:none;">
+    <div class="card"><div id="trackerView" class="muted">Caricamento…</div></div>
+    <div class="adminonly">
+      <div class="admintitle">🔧 Gestione download TAK Tracker (riservata)</div>
+      <div class="card">
+        <div class="muted" style="font-size:.85rem;">
+          Scarica da tak.gov l'APK di TAK Tracker (Android) della versione scelta; se il sito pubblica lo SHA256,
+          il file viene verificato.
+        </div>
+        <button id="trackerLoad" style="margin-top:.6rem;">Cerca versioni TAK Tracker</button>
+        <div id="trackerVersions" style="margin-top:.6rem;"></div>
+        <div id="trackerAssets" style="margin-top:.6rem;"></div>
+      </div>
+    <div class="card hidden" id="trackerDlCard">
+      <h2>Download</h2>
+      <div id="trackerCmd" class="muted"></div>
+      <div id="trackerPhase" class="muted" style="margin-top:.3rem;"></div>
+      <div class="barOuter" style="margin:.4rem 0;"><div class="barInner" id="trackerBar"></div></div>
+      <button id="trackerStop" class="stop hidden">■ Stop</button>
+      <div id="trackerFiles" class="flist" style="max-height:240px; overflow:auto;"></div>
+      <div id="trackerDone" class="muted" style="margin-top:.4rem;"></div>
     </div>
     </div>
   </div>
@@ -3662,6 +3723,7 @@ function loadAll(){
   loadoutVersions('atak','atak-civ')();
   loadoutVersions('wintak','wintak-civ')();
   takxVersions();
+  trackerVersions();
 }
 function loginOk(){ $('loginState').textContent='✓ Accesso eseguito.'; $('loginState').className='ok'; show('otpRow',false); showPage('Tak'); loadAll(); }
 $('loginBtn').onclick = async () => {
@@ -3961,11 +4023,12 @@ $('file').onchange=(ev)=>{
 
 // ---- Navigazione a schede ----
 function showPage(name){
-  ['Login','Tak','Atak','Wintak','Takx','Maps','TakLogin','Onboard'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
+  ['Login','Tak','Atak','Wintak','Takx','Tracker','Maps','TakLogin','Onboard'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
   document.querySelectorAll('.navbtn').forEach(b=> b.classList.toggle('active', b.dataset.page===name));
   if(name==='Atak')     loadExisting('atak','atak-civ');
   if(name==='Wintak')   loadExisting('wintak','wintak-civ');
   if(name==='Takx')     loadExisting('takx','takx-civ');
+  if(name==='Tracker')  loadExisting('tracker','tak-tracker');
   if(name==='Onboard')  loadOnboard();
   if(name==='Maps')     loadMaps();
   if(name==='TakLogin'){ loadTakState(); loadTakGroups(); loadTakUsers(); }
@@ -4112,7 +4175,7 @@ async function loadoutDeleteFile(product, rel){
   if(!confirm('Eliminare '+rel+' ?')) return;
   const j = await (await fetch('api/loadout/delete',{method:'POST',headers:{'Content-Type':'application/json'},
                     body:JSON.stringify({product, name:rel})})).json();
-  if(j.ok){ loadProducts(); if(takxCur) takxFiles(takxCur); }
+  if(j.ok){ loadProducts(); if(directCur.takx) takxFiles(directCur.takx); if(directCur.tracker) trackerFiles(directCur.tracker); }
   else msg(j.error||'Errore eliminazione','err');
 }
 // Riempe un elenco con righe "🗑 nome (dimensione)".
@@ -4155,72 +4218,80 @@ $('wintakLoad').onclick = loadoutVersions('wintak','wintak-civ');
 $('atakStop').onclick   = ()=>loadoutStop('atak');
 $('wintakStop').onclick = ()=>loadoutStop('wintak');
 
-// ---- TAKX-CIV (installer diretti per versione, niente loadout) ----
-let takxCur=null, takxEs=null;
-async function takxVersions(){
-  const box=$('takxVersions'); box.innerHTML='<span class="muted">Ricerca…</span>'; $('takxAssets').innerHTML='';
-  const j = await (await fetch('api/takx/versions')).json();
-  if(j.error){ box.innerHTML='<span class="err">'+j.error+'</span>'; return; }
-  if(!j.versions || !j.versions.length){ box.innerHTML='<span class="muted">Nessuna versione trovata.</span>'; return; }
-  box.innerHTML='';
-  const sel=document.createElement('select');
-  sel.style.cssText='width:100%; max-width:340px; background:#0f1419; color:#e6e6e6; border:1px solid #2a3441; border-radius:8px; padding:.4rem;';
-  j.versions.forEach(v=>{ const o=document.createElement('option'); o.value=v.id; o.textContent=v.label; sel.appendChild(o); });
-  if(takxCur && j.versions.some(v=>v.id===takxCur)) sel.value=takxCur;
-  sel.onchange=()=>takxFiles(sel.value);
-  box.appendChild(sel);
-  takxFiles(sel.value);
+// ---- Prodotti a download diretto (TAKX-CIV, TAK Tracker): file per versione, niente loadout ----
+// Una gestione per prodotto: pfx = prefisso degli id HTML (takx/tracker), product = id del prodotto.
+const directCur={}, directEs={};
+function directAdmin(pfx, product){
+  const q='product='+encodeURIComponent(product);
+  async function versions(){
+    const box=$(pfx+'Versions'); box.innerHTML='<span class="muted">Ricerca…</span>'; $(pfx+'Assets').innerHTML='';
+    let j; try{ j = await (await fetch('api/takx/versions?'+q)).json(); }catch(e){ j={error:'richiesta non riuscita'}; }
+    if(j.error){ box.innerHTML=''; const e=document.createElement('span'); e.className='err'; e.textContent=j.error; box.appendChild(e); return; }
+    if(!j.versions || !j.versions.length){ box.innerHTML='<span class="muted">Nessuna versione trovata.</span>'; return; }
+    box.innerHTML='';
+    const sel=document.createElement('select');
+    sel.style.cssText='width:100%; max-width:340px; background:#0f1419; color:#e6e6e6; border:1px solid #2a3441; border-radius:8px; padding:.4rem;';
+    j.versions.forEach(v=>{ const o=document.createElement('option'); o.value=v.id; o.textContent=v.label; sel.appendChild(o); });
+    if(directCur[pfx] && j.versions.some(v=>v.id===directCur[pfx])) sel.value=directCur[pfx];
+    sel.onchange=()=>files(sel.value);
+    box.appendChild(sel);
+    files(sel.value);
+  }
+  async function files(ver){
+    directCur[pfx]=ver;
+    const box=$(pfx+'Assets'); box.innerHTML='<span class="muted">Lettura file della versione…</span>';
+    let j; try{ j = await (await fetch('api/takx/files?'+q+'&version='+encodeURIComponent(ver))).json(); }catch(e){ j={error:'richiesta non riuscita'}; }
+    if(directCur[pfx]!==ver) return;   // nel frattempo è stata scelta un'altra versione
+    if(j.error){ box.innerHTML=''; const e=document.createElement('span'); e.className='err'; e.textContent=j.error; box.appendChild(e); return; }
+    if(!j.files || !j.files.length){ box.innerHTML='<span class="muted">Nessun file per questa versione.</span>'; return; }
+    box.innerHTML='';
+    j.files.forEach(f=>{
+      const mine = f.host && f.kind==='installer';
+      const b=document.createElement('button'); b.className='pkg'+(mine?' rec':'')+(f.downloaded?' dl':'');
+      b.title=f.sha256 ? 'SHA256: '+f.sha256 : 'Nessun SHA256 pubblicato';
+      const tag=document.createElement('span'); tag.className='tag'+(f.downloaded?' dl':'');
+      tag.textContent = f.downloaded ? '✓ scaricato ('+fmt(f.localSize)+')' : (mine ? 'questo sistema' : '');
+      b.appendChild(tag);
+      b.appendChild(document.createTextNode('⬇ '+(f.platform?f.platform+' — ':'')+f.name+(f.size?'  ('+f.size+')':'')));
+      b.onclick=()=>{ if(f.downloaded && !confirm(f.name+' è già presente. Scaricarlo di nuovo?')) return; download(ver, f.name); };
+      box.appendChild(b);
+    });
+  }
+  function download(ver, name){
+    if(directEs[pfx]){ directEs[pfx].close(); directEs[pfx]=null; }
+    show(pfx+'DlCard',true); show(pfx+'Stop',true);
+    $(pfx+'Files').innerHTML=''; $(pfx+'Done').textContent=''; $(pfx+'Done').className='muted';
+    $(pfx+'Cmd').textContent=name;
+    $(pfx+'Phase').textContent='Avvio…'; $(pfx+'Bar').style.width='0%'; $(pfx+'Bar').classList.remove('indet');
+    const es=new EventSource('api/takx/download?'+q+'&version='+encodeURIComponent(ver)+'&file='+encodeURIComponent(name)); directEs[pfx]=es;
+    es.onmessage=(e)=>{
+      const d=JSON.parse(e.data);
+      if(d.error){ $(pfx+'Done').textContent='Errore: '+d.error; $(pfx+'Done').className='err'; show(pfx+'Stop',false); es.close(); directEs[pfx]=null; return; }
+      if(d.finished){ $(pfx+'Bar').classList.remove('indet'); $(pfx+'Bar').style.width='100%'; show(pfx+'Stop',false);
+        $(pfx+'Done').textContent='✓ Completato: '+d.path+' ('+fmt(d.size)+')'+(d.verified?' — SHA256 verificato':''); $(pfx+'Done').className='ok';
+        es.close(); directEs[pfx]=null; loadExisting(pfx, product); loadProducts(); files(ver); return; }
+      if(d.dl){ const spd=d.speed?'  ·  '+fmt(d.speed)+'/s':''; const eta=fmtEta(d.eta); const t=eta?'  ·  ETA '+eta:'';
+        if(d.total>0){ $(pfx+'Bar').classList.remove('indet'); $(pfx+'Bar').style.width=((d.pct||0)*100).toFixed(0)+'%';
+          $(pfx+'Phase').textContent='Scaricamento… '+((d.pct||0)*100).toFixed(0)+'%  ('+fmt(d.done)+' / '+fmt(d.total)+')'+spd+t; }
+        else { $(pfx+'Bar').classList.add('indet'); $(pfx+'Phase').textContent='Scaricamento… '+fmt(d.done)+spd; }
+        return; }
+      if(d.line){ $(pfx+'Phase').textContent=d.line; lAppend(pfx,d.line); return; }
+    };
+    es.onerror=()=>{ show(pfx+'Stop',false); es.close(); directEs[pfx]=null; };
+  }
+  $(pfx+'Load').onclick = versions;
+  $(pfx+'Stop').onclick = ()=>{ if(directEs[pfx]){ directEs[pfx].close(); directEs[pfx]=null; } loadoutStop(pfx); };
+  return {versions, files};
 }
-async function takxFiles(ver){
-  takxCur=ver;
-  const box=$('takxAssets'); box.innerHTML='<span class="muted">Lettura file della versione…</span>';
-  const j = await (await fetch('api/takx/files?version='+encodeURIComponent(ver))).json();
-  if(takxCur!==ver) return;   // nel frattempo è stata scelta un'altra versione
-  if(j.error){ box.innerHTML='<span class="err">'+j.error+'</span>'; return; }
-  if(!j.files || !j.files.length){ box.innerHTML='<span class="muted">Nessun file per questa versione.</span>'; return; }
-  box.innerHTML='';
-  j.files.forEach(f=>{
-    const mine = f.host && f.kind==='installer';
-    const b=document.createElement('button'); b.className='pkg'+(mine?' rec':'')+(f.downloaded?' dl':'');
-    b.title=f.sha256 ? 'SHA256: '+f.sha256 : 'Nessun SHA256 pubblicato';
-    const tag=document.createElement('span'); tag.className='tag'+(f.downloaded?' dl':'');
-    tag.textContent = f.downloaded ? '✓ scaricato ('+fmt(f.localSize)+')' : (mine ? 'questo sistema' : '');
-    b.appendChild(tag);
-    b.appendChild(document.createTextNode('⬇ '+(f.platform?f.platform+' — ':'')+f.name+(f.size?'  ('+f.size+')':'')));
-    b.onclick=()=>{ if(f.downloaded && !confirm(f.name+' è già presente. Scaricarlo di nuovo?')) return; takxDownload(ver, f.name); };
-    box.appendChild(b);
-  });
-}
-function takxDownload(ver, name){
-  if(takxEs){ takxEs.close(); takxEs=null; }
-  show('takxDlCard',true); show('takxStop',true);
-  $('takxFiles').innerHTML=''; $('takxDone').textContent=''; $('takxDone').className='muted';
-  $('takxCmd').textContent=name;
-  $('takxPhase').textContent='Avvio…'; $('takxBar').style.width='0%'; $('takxBar').classList.remove('indet');
-  const es=new EventSource('api/takx/download?version='+encodeURIComponent(ver)+'&file='+encodeURIComponent(name)); takxEs=es;
-  es.onmessage=(e)=>{
-    const d=JSON.parse(e.data);
-    if(d.error){ $('takxDone').textContent='Errore: '+d.error; $('takxDone').className='err'; show('takxStop',false); es.close(); takxEs=null; return; }
-    if(d.finished){ $('takxBar').classList.remove('indet'); $('takxBar').style.width='100%'; show('takxStop',false);
-      $('takxDone').textContent='✓ Completato: '+d.path+' ('+fmt(d.size)+')'+(d.verified?' — SHA256 verificato':''); $('takxDone').className='ok';
-      es.close(); takxEs=null; loadExisting('takx','takx-civ'); loadProducts(); takxFiles(ver); return; }
-    if(d.dl){ const spd=d.speed?'  ·  '+fmt(d.speed)+'/s':''; const eta=fmtEta(d.eta); const t=eta?'  ·  ETA '+eta:'';
-      if(d.total>0){ $('takxBar').classList.remove('indet'); $('takxBar').style.width=((d.pct||0)*100).toFixed(0)+'%';
-        $('takxPhase').textContent='Scaricamento… '+((d.pct||0)*100).toFixed(0)+'%  ('+fmt(d.done)+' / '+fmt(d.total)+')'+spd+t; }
-      else { $('takxBar').classList.add('indet'); $('takxPhase').textContent='Scaricamento… '+fmt(d.done)+spd; }
-      return; }
-    if(d.line){ $('takxPhase').textContent=d.line; lAppend('takx',d.line); return; }
-  };
-  es.onerror=()=>{ show('takxStop',false); es.close(); takxEs=null; };
-}
-$('takxLoad').onclick = takxVersions;
-$('takxStop').onclick = ()=>{ if(takxEs){ takxEs.close(); takxEs=null; } loadoutStop('takx'); };
+const takxAdm=directAdmin('takx','takx-civ'), trackerAdm=directAdmin('tracker','tak-tracker');
+const takxVersions=takxAdm.versions, takxFiles=takxAdm.files, trackerVersions=trackerAdm.versions, trackerFiles=trackerAdm.files;
 
 // ---- Schede prodotto (ATAK + WinTAK + TAKX) ----
 // ---- Schede ATAK-CIV / WinTAK / TAKX: vista operatori (+ gestione se sbloccato) ----
 const PRODS=[ {id:'atak-civ', pfx:'atak', label:'ATAK-CIV'},
               {id:'wintak-civ', pfx:'wintak', label:'WinTAK-CIV'},
-              {id:'takx-civ', pfx:'takx', label:'TAKX-CIV'} ];
+              {id:'takx-civ', pfx:'takx', label:'TAKX-CIV'},
+              {id:'tak-tracker', pfx:'tracker', label:'TAK Tracker'} ];
 const viewData={}, viewSel={}, viewFilter={};
 async function loadProducts(){ await Promise.all(PRODS.map(p=>loadExisting(p.pfx, p.id))); }
 function cmpVer(a,b){ const x=a.split('.').map(Number), y=b.split('.').map(Number);
@@ -4240,6 +4311,7 @@ function prettyFile(it){
     if((m=base.match(/^WinTAK-(\d[\d.]*)-civ-.*\.(exe|msi)$/i))) return {t:'WinTAK-CIV '+m[1]+(m[2].toLowerCase()==='msi'?' · pacchetto MSI':' · installer EXE'), s:base};
     if(/^takx-windows/i.test(base)) return {t:'TAKX per Windows', s:base};
     if(/^takx-(unix|linux)/i.test(base)) return {t:'TAKX per Linux', s:base};
+    if((m=base.match(/^TakTracker-(\d[\d.]*)-.*\.apk$/i))) return {t:'TAK Tracker '+m[1]+' · Android', s:base};
     return {t:base, s:dir};
   }
   if((m=base.match(/^ATAK-Plugin-(.+?)-(\d[\w.]*?)-[0-9a-f]{6,}-\d+\.\d+\.\d+-civ/i))) return {t:m[1]+'  '+m[2], s:dir+base};
@@ -4300,7 +4372,7 @@ function renderView(id){
     const sec=(title, arr, big)=>{ if(!arr.length) return null;
       const hh=document.createElement('h3'); hh.className='prodhdr'; hh.textContent=title+(arr.length>1?' ('+arr.length+')':''); box.appendChild(hh);
       const l=viewList(id, arr, big); box.appendChild(l); return l; };
-    sec(id==='takx-civ' ? 'Installer' : (prods.length>1 ? 'Prodotti' : 'Prodotto'), prods, true);
+    sec(id==='takx-civ' ? 'Installer' : id==='tak-tracker' ? 'App' : (prods.length>1 ? 'Prodotti' : 'Prodotto'), prods, true);
     if(plugs.length){
       const hh=document.createElement('h3'); hh.className='prodhdr'; hh.textContent='Plugin ('+plugs.length+')'; box.appendChild(hh);
       let listEl=null;
@@ -4313,7 +4385,7 @@ function renderView(id){
       draw();
     }
     if(sdk.length){ const d=document.createElement('details'); d.className='more';
-      const su=document.createElement('summary'); su.textContent='Risorse per sviluppatori ('+sdk.length+')'; d.appendChild(su);
+      const su=document.createElement('summary'); su.textContent=(id==='tak-tracker'?'Documentazione e risorse':'Risorse per sviluppatori')+' ('+sdk.length+')'; d.appendChild(su);
       d.appendChild(viewList(id, sdk, false)); box.appendChild(d); }
   }
   if(others.length){ const d=document.createElement('details'); d.className='more';

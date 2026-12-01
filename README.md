@@ -143,6 +143,11 @@ Scheda **Mappe**: sorgenti mappa di [ATAK-Maps](https://github.com/joshuafuller/
 aggiornabili dall'ultima release (area riservata). Gli operatori le aggiungono ad ATAK con un
 tocco (`tak://com.atakmap.app/import?url=...`), col QR code o scaricando il data package `.zip`.
 
+## TAK Tracker
+
+Scheda **TAK Tracker**: APK per Android (e guida utente) scaricati da `tak.gov/products/tak-tracker`,
+come per TAKX (download diretti con verifica SHA256, cartella `TAKTRACKER/`).
+
 ## Iconset Softair
 
 Iconset per ATAK/WinTAK/iTAK/TAKX (obiettivi, In/Out Obj, waypoint, recon, spotmap, ingresso,
