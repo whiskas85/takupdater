@@ -2976,6 +2976,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   .brand { display:flex; align-items:center; gap:.8rem; margin:.2rem 0 .4rem; }
   .appver { color:#9aa6b2; text-decoration:none; }
   .appver.upd { color:#e3a008; font-weight:600; }
+  .appver.nolink { cursor:default; pointer-events:none; }
   .updnotes { white-space:pre-wrap; font-size:.82rem; background:#0f1419; border:1px solid #2a3441; border-radius:8px; padding:.5rem; margin-top:.4rem; max-height:200px; overflow:auto; }
   .brand img { height:60px; width:auto; filter:drop-shadow(0 2px 6px rgba(0,0,0,.5)); }
   .brand h1 { margin:0; }
@@ -4002,6 +4003,7 @@ function applyProtect(){
   document.querySelectorAll('.adminonly').forEach(el=> el.style.display = locked ? 'none' : '');
   PRODS.forEach(p=>{ if(viewData[p.id]) renderView(p.id); });
   if(mapsData) renderMaps();
+  renderAppVer();
 }
 function renderProtectCard(){
   const p=protect.isProtected;
@@ -4814,11 +4816,10 @@ async function checkUpdate(force){
   $('updCurrent').textContent=j.current; $('updCurrent').title=j.build||'';
   $('updMode').textContent=j.mode||'—';
   $('updRepo').textContent='github.com/'+j.repo; $('updRepo').href=j.url||('https://github.com/'+j.repo);
-  const av=$('appVer'); av.textContent='v'+j.current; av.classList.toggle('upd', !!j.available);
+  renderAppVer();
   show('updNotes',false); show('updInstall',false);
   if(j.error){ $('updPill').textContent='?'; $('updState').textContent=j.error; $('updState').className='err'; return; }
   if(j.available){
-    av.textContent='v'+j.current+' · ⬆ '+j.latest+' disponibile';
     $('updPill').textContent='⬆ '+j.latest;
     $('updState').innerHTML='<b style="color:#e3a008;">Disponibile la versione '+escHtml(j.latest)+'</b>'
       +(j.canInstall?'':'<br><span class="muted">'+escHtml(j.reason||'')+'</span>');
@@ -4829,6 +4830,17 @@ async function checkUpdate(force){
     $('updPill').textContent='aggiornata ✓';
     $('updState').textContent='✓ App aggiornata (ultima versione pubblicata: '+j.latest+').'; $('updState').className='ok';
   }
+}
+// Versione nell'intestazione: avviso e link all'aggiornamento solo per chi può gestire l'app;
+// da bloccato è solo il numero di versione (l'aggiornamento sta nella scheda riservata Accesso).
+function renderAppVer(){
+  const av=$('appVer'), j=updInfo, admin=canModify();
+  if(!j){ return; }
+  const upd=admin && !!j.available && !j.error;
+  av.textContent='v'+j.current+(upd?' · ⬆ '+j.latest+' disponibile':'');
+  av.classList.toggle('upd', upd);
+  av.classList.toggle('nolink', !admin);
+  av.title=admin?'Aggiornamento app':'';
 }
 function waitRestart(ver){
   const t0=Date.now();
@@ -4852,7 +4864,7 @@ $('diagRefresh').onclick=async ()=>{
     el.textContent = j.error ? j.error : ((j.lines||[]).join('\n') || 'Nessun evento registrato dall\'ultimo avvio.'); }
   catch(e){ el.textContent='Lettura non riuscita.'; }
 };
-$('appVer').onclick=(e)=>{ e.preventDefault(); showPage('Login'); $('updCard').scrollIntoView({behavior:'smooth'}); };
+$('appVer').onclick=(e)=>{ e.preventDefault(); if(!canModify()) return; showPage('Login'); $('updCard').scrollIntoView({behavior:'smooth'}); };
 $('updInstall').onclick=async ()=>{
   if(!updInfo || !updInfo.available) return;
   if(!confirm('Scaricare e installare la versione '+updInfo.latest+'?\nL\'app verrà compilata e riavviata (circa 1-2 minuti).')) return;

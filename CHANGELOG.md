@@ -3,6 +3,12 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.8.2] - 2026-12-01
+
+### Corretto
+- Da bloccato, la versione nell'intestazione non segnala più gli aggiornamenti e non porta più alla
+  scheda riservata Accesso: mostra solo il numero di versione.
+
 ## [2.8.1] - 2026-12-01
 
 ### Modificato
