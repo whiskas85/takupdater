@@ -3,6 +3,12 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.8.1] - 2026-12-01
+
+### Modificato
+- Scheda ATAK: la sezione «Iconset Softair» per ora è visibile solo a sito sbloccato; gli
+  operatori non la vedono. Il profilo iconset sul TAK Server funziona come prima.
+
 ## [2.8.0] - 2026-11-30
 
 ### Aggiunto

@@ -4279,7 +4279,7 @@ function renderView(id){
   const note=(t,c)=>{ const d=document.createElement('div'); d.className=c||'muted'; d.style.fontSize='.88rem'; d.textContent=t; box.appendChild(d); };
   if(!all.length){
     note('Nessun file disponibile al momento.'+(canModify()?' Scaricali da tak.gov con la «Gestione download» qui sotto, oppure caricali qui.':''));
-    if(id==='atak-civ') box.appendChild(iconsetSection());
+    if(id==='atak-civ' && canModify()) box.appendChild(iconsetSection());   // iconset: per ora solo da sbloccato
     if(canModify()) box.appendChild(uploadPanel(id, sel||''));
     return;
   }
@@ -4317,7 +4317,7 @@ function renderView(id){
   if(others.length){ const d=document.createElement('details'); d.className='more';
     const su=document.createElement('summary'); su.textContent='Altri plugin, senza versione indicata ('+others.length+')'; d.appendChild(su);
     d.appendChild(viewList(id, others, false)); box.appendChild(d); }
-  if(id==='atak-civ') box.appendChild(iconsetSection());
+  if(id==='atak-civ' && canModify()) box.appendChild(iconsetSection());   // iconset: per ora solo da sbloccato
   // Update Server per ATAK: solo nella gestione (per gli operatori basta il pacchetto di onboarding)
   if(id==='atak-civ' && sel && canModify()) renderRepoBox(box, sel);
   if(canModify() && sel){

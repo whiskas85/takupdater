@@ -148,7 +148,7 @@ tocco (`tak://com.atakmap.app/import?url=...`), col QR code o scaricando il data
 Iconset per ATAK/WinTAK/iTAK/TAKX (obiettivi, In/Out Obj, waypoint, recon, spotmap, ingresso,
 esfiltrazione, parcheggio): **colore = da fare, grigio con ✓ = fatto**. Generato da
 `iconset/make_iconset.py` (`python iconset/make_iconset.py`) e incluso nell'app come risorsa.
-Scheda **ATAK**: anteprima e download per tutti; da sbloccato, «📡 Aggiorna il profilo iconset sul
+Scheda **ATAK**, per ora solo da sbloccato (gli operatori non la vedono): anteprima e download; «📡 Aggiorna il profilo iconset sul
 TAK Server» lo pubblica nel Device Profile `TAK Updater - Iconset Softair` (tipo *Connection*,
 tutti i gruppi), che il server invia a ogni dispositivo al collegamento.
 L'UID dell'iconset è fisso: i marker condivisi puntano a `<UID>/<gruppo>/<file>.png`.
