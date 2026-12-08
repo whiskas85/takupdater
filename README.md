@@ -148,6 +148,13 @@ tocco (`tak://com.atakmap.app/import?url=...`), col QR code o scaricando il data
 Scheda **TAK Tracker**: APK per Android (e guida utente) scaricati da `tak.gov/products/tak-tracker`,
 come per TAKX (download diretti con verifica SHA256, cartella `TAKTRACKER/`).
 
+## Novità delle versioni
+
+Da sbloccato, «📰 Salva le novità di tutte le versioni (tak.gov)» (schede prodotto e TAK Server) legge
+il riquadro «New in X.Y.Z» di ogni versione su tak.gov e lo salva in `~/.takupdater/whatsnew/<prodotto>/`
+(HTML ripulito: solo formattazione e link). Le schede mostrano le novità della versione scelta.
+TAK Tracker al momento non pubblica novità su tak.gov.
+
 ## Iconset Softair
 
 Iconset per ATAK/WinTAK/iTAK/TAKX (obiettivi, In/Out Obj, waypoint, recon, spotmap, ingresso,

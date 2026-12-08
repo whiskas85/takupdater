@@ -3,6 +3,17 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.10.0] - 2026-12-08
+
+### Aggiunto
+- **Novità delle versioni** («New in X.Y.Z» di tak.gov) salvate sul server per tutte le versioni di
+  TAK Server, ATAK-CIV, WinTAK-CIV, TAKX-CIV e TAK Tracker (`~/.takupdater/whatsnew/`), ripulite e
+  consultabili anche senza tak.gov.
+- Schede ATAK, WinTAK, TAKX e TAK Tracker: riquadro «📰 Novità» della versione scelta, visibile anche
+  agli operatori; da sbloccato, le novità delle altre versioni e il pulsante «📰 Salva le novità di
+  tutte le versioni (tak.gov)».
+- Scheda TAK Server: sezione «📰 Novità delle versioni TAK Server» con tutte le versioni salvate.
+
 ## [2.9.2] - 2026-12-08
 
 ### Modificato

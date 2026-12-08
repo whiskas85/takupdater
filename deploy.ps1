@@ -18,7 +18,7 @@ $ErrorActionPreference = "Stop"
 $dest = "$RemoteUser@$RemoteHost"
 
 # Solo i file sorgente (niente bin/obj/publish: si ricompila sul server).
-$files = @("Program.cs", "ApkReader.cs", "AtakRepo.cs", "Certs.cs", "MapsRepo.cs", "TakPublish.cs", "Downloads.cs", "Diag.cs", "Iconset.cs", "Uploads.cs", "TakUpdater.csproj", "takupdater.sh", "updateApp.sh", "logo.png", "README.md", "CHANGELOG.md")
+$files = @("Program.cs", "ApkReader.cs", "AtakRepo.cs", "Certs.cs", "MapsRepo.cs", "TakPublish.cs", "Downloads.cs", "Diag.cs", "Iconset.cs", "Uploads.cs", "WhatsNew.cs", "TakUpdater.csproj", "takupdater.sh", "updateApp.sh", "logo.png", "README.md", "CHANGELOG.md")
 
 Write-Host "==> Copia sorgenti su ${dest}:$RemoteDir" -ForegroundColor Cyan
 # Un solo scp per tutti i file: la password SSH viene chiesta una volta sola.

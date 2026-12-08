@@ -215,6 +215,8 @@ app.MapGet ("/api/browse",          (string? path) => Results.Json(Engine.Browse
 app.MapGet ("/api/onboard/dir",      () => Results.Json(Engine.GetOnboardDir()));
 app.MapPost("/api/onboard/dir",      (TextDto dto) => Engine.SetOnboardDir(dto));
 app.MapGet ("/api/onboard/sections", () => Results.Json(Engine.OnboardSections()));
+app.MapGet ("/api/whatsnew",         (string? product) => Results.Json(Engine.WhatsNewList(product)));
+app.MapPost("/api/whatsnew/sync",    (string? product) => Engine.WhatsNewSyncAsync(product));
 app.MapMethods("/api/onboard/file", getHead, (HttpContext c, string section, string name, string? raw) => Engine.ServeOnboardFileAsync(c, section, name, raw is "1" or "true"));
 app.MapGet ("/api/protect/state",          (HttpContext c) => Results.Json(Engine.ProtectState(c)));
 app.MapPost("/api/protect/enable",         (HttpContext c, ProtectDto dto) => Engine.ProtectEnable(c, dto));
@@ -2332,7 +2334,7 @@ static partial class Engine
         "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
         "/api/loadout/download", "/api/loadout/delete", "/api/loadout/upload", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/maps/default", "/api/install", "/api/restart",
         "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
-        "/api/tak", "/api/quit", "/api/diag",
+        "/api/tak", "/api/quit", "/api/diag", "/api/whatsnew/sync",
     };
     public static bool IsRestrictedPath(string path) =>
         RestrictedPrefixes.Any(p => path.StartsWith(p, StringComparison.OrdinalIgnoreCase));
@@ -2991,6 +2993,11 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   .mdbody h2 { font-size:1.02rem; color:#cfe2ff; margin:.6rem 0 .4rem; }
   .mdbody h3 { font-size:.95rem; color:#cfe2ff; margin:.5rem 0 .3rem; }
   .mdbody p { margin:.4rem 0; }
+  .wnbox { margin:.6rem 0; }
+  .wnbox > summary { cursor:pointer; color:#cfe2ff; font-weight:600; }
+  .wnbox .mdbody { background:#12171e; border:1px solid #1c2530; border-radius:8px; padding:.4rem .8rem; margin-top:.4rem; max-height:420px; overflow:auto; }
+  .wnbox .mdbody ul { margin:.2rem 0 .5rem 1.1rem; padding:0; }
+  .wnbox .mdbody a { color:#7fb3ff; }
   .mdbody ul, .mdbody ol { margin:.3rem 0 .3rem 1.2rem; padding:0; }
   .mdbody li { margin:.15rem 0; }
   .mdbody a { color:#4da3ff; }
@@ -3331,6 +3338,12 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <summary class="muted" style="cursor:pointer;">Altri pacchetti (non installabili su questo sistema)</summary>
       <div id="otherPackages"></div>
     </details>
+  </div>
+
+  <!-- Novità delle versioni (What's new da tak.gov) -->
+  <div class="card" id="wnTakCard">
+    <h2>📰 Novità delle versioni TAK Server</h2>
+    <div id="wnTak" class="muted" style="font-size:.88rem;">Caricamento…</div>
   </div>
 
     </div><div class="col">
@@ -4056,6 +4069,7 @@ function showPage(name){
   if(name==='Onboard')  loadOnboard();
   if(name==='Maps')     loadMaps();
   if(name==='TakLogin'){ loadTakState(); loadTakGroups(); loadTakUsers(); }
+  if(name==='Tak')      loadWhatsNew('tak-server', renderWnTak);
 }
 document.querySelectorAll('.navbtn[data-page]').forEach(b=> b.onclick=()=>showPage(b.dataset.page));
 
@@ -4091,6 +4105,7 @@ function applyProtect(){
   PRODS.forEach(p=>{ if(viewData[p.id]) renderView(p.id); });
   if(mapsData) renderMaps();
   renderAppVer();
+  if(wnData['tak-server']) renderWnTak();
 }
 function renderProtectCard(){
   const p=protect.isProtected;
@@ -4310,6 +4325,49 @@ function directAdmin(pfx, product){
 const takxAdm=directAdmin('takx','takx-civ'), trackerAdm=directAdmin('tracker','tak-tracker');
 const takxVersions=takxAdm.versions, takxFiles=takxAdm.files, trackerVersions=trackerAdm.versions, trackerFiles=trackerAdm.files;
 
+// ---- Novità delle versioni («New in X.Y.Z» da tak.gov), salvate sul server ----
+const wnData={}, wnLoading={};
+function loadWhatsNew(product, after){
+  if(wnLoading[product]) return; wnLoading[product]=1;
+  fetch('api/whatsnew?product='+encodeURIComponent(product)).then(r=>r.json())
+    .then(j=>{ wnData[product]=j.entries||[]; }).catch(()=>{ wnData[product]=[]; })
+    .finally(()=>{ wnLoading[product]=0; if(after) after(); });
+}
+// Riquadro richiudibile con le note di una voce salvata.
+function wnDetails(e, open, prefix){
+  const d=document.createElement('details'); d.className='wnbox'; if(open) d.open=true;
+  const su=document.createElement('summary'); su.textContent=(prefix||'📰 ')+e.title+(e.title.includes(e.version)?'':' ('+e.version+')');
+  const b=document.createElement('div'); b.className='mdbody'; b.innerHTML=e.html;   // HTML già ripulito dal server
+  const f=document.createElement('div'); f.className='muted'; f.style.fontSize='.75rem';
+  f.textContent='Da tak.gov ('+e.id+'), salvato il '+new Date(e.fetched).toLocaleDateString();
+  b.appendChild(f); d.append(su, b); return d;
+}
+// Pulsante (riservato) che salva le novità di tutte le versioni di un prodotto.
+function wnSyncButton(product, onDone){
+  const w=document.createElement('span');
+  const b=document.createElement('button'); b.className='secondary'; b.textContent='📰 Salva le novità di tutte le versioni (tak.gov)';
+  const st=document.createElement('span'); st.className='muted'; st.style.cssText='font-size:.82rem; margin-left:.4rem;';
+  b.onclick=async ()=>{
+    b.disabled=true; st.className='muted'; st.textContent='Lettura delle pagine di tutte le versioni su tak.gov…';
+    let j; try{ j=await (await fetch('api/whatsnew/sync?product='+encodeURIComponent(product),{method:'POST'})).json(); }
+    catch(e){ j={ok:false,error:'richiesta non riuscita'}; }
+    b.disabled=false;
+    st.className=j.ok?'ok':'err'; st.textContent=j.ok ? '✓ '+j.message : 'Errore: '+(j.error||'non riuscito');
+    loadWhatsNew(product, onDone);
+  };
+  w.append(b, st); return w;
+}
+// Scheda TAK Server: tutte le versioni salvate (la più recente aperta).
+function renderWnTak(){
+  const box=$('wnTak'); if(!box) return;
+  box.innerHTML=''; box.className='';
+  const list=wnData['tak-server']||[];
+  if(!list.length){ const n=document.createElement('div'); n.className='muted'; n.style.fontSize='.88rem';
+    n.textContent='Nessuna novità salvata.'+(canModify()?' Premi il pulsante per scaricarle da tak.gov.':''); box.appendChild(n); }
+  list.forEach((e,i)=>box.appendChild(wnDetails(e, i===0)));
+  if(canModify()){ const a=document.createElement('div'); a.style.marginTop='.5rem'; a.appendChild(wnSyncButton('tak-server', renderWnTak)); box.appendChild(a); }
+}
+
 // ---- Schede prodotto (ATAK + WinTAK + TAKX) ----
 // ---- Schede ATAK-CIV / WinTAK / TAKX: vista operatori (+ gestione se sbloccato) ----
 const PRODS=[ {id:'atak-civ', pfx:'atak', label:'ATAK-CIV'},
@@ -4363,6 +4421,7 @@ function renderView(id){
   if(!viewSel[id] || !vers.includes(viewSel[id])) viewSel[id]=latest;
   const sel=viewSel[id];
   if(id==='atak-civ' && sel) loadRepoIcons(id, sel);
+  if(!wnData[id]) loadWhatsNew(id, ()=>renderView(id));
   box.innerHTML=''; box.className='';
   const head=document.createElement('div'); head.className='vhead';
   const h=document.createElement('h2'); h.textContent=p.label; head.appendChild(h);
@@ -4397,6 +4456,8 @@ function renderView(id){
       const hh=document.createElement('h3'); hh.className='prodhdr'; hh.textContent=title+(arr.length>1?' ('+arr.length+')':''); box.appendChild(hh);
       const l=viewList(id, arr, big); box.appendChild(l); return l; };
     sec(id==='takx-civ' ? 'Installer' : id==='tak-tracker' ? 'App' : (prods.length>1 ? 'Prodotti' : 'Prodotto'), prods, true);
+    const wn=(wnData[id]||[]).find(e=>e.version===sel);
+    if(wn) box.appendChild(wnDetails(wn, false, '📰 Novità: '));
     if(plugs.length){
       const hh=document.createElement('h3'); hh.className='prodhdr'; hh.textContent='Plugin ('+plugs.length+')'; box.appendChild(hh);
       let listEl=null;
@@ -4418,6 +4479,14 @@ function renderView(id){
   if(id==='atak-civ' && canModify()) box.appendChild(iconsetSection());   // iconset: per ora solo da sbloccato
   // Update Server per ATAK: solo nella gestione (per gli operatori basta il pacchetto di onboarding)
   if(id==='atak-civ' && sel && canModify()) renderRepoBox(box, sel);
+  if(canModify()){
+    const wa=document.createElement('div'); wa.className='vadmin';
+    const others=(wnData[id]||[]).filter(e=>e.version!==sel);
+    if(others.length){ const d=document.createElement('details'); d.className='more';
+      const su=document.createElement('summary'); su.textContent='📰 Novità delle altre versioni ('+others.length+')'; d.appendChild(su);
+      others.forEach(e=>d.appendChild(wnDetails(e, false))); wa.appendChild(d); }
+    wa.appendChild(wnSyncButton(id, ()=>renderView(id))); box.appendChild(wa);
+  }
   if(canModify() && sel){
     const ad=document.createElement('div'); ad.className='vadmin';
     const b1=document.createElement('button'); b1.className='stop'; b1.textContent='🗑 Elimina la versione '+sel;
