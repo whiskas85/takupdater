@@ -1874,7 +1874,9 @@ static partial class Engine
         if (!root && OperatingSystem.IsLinux() && !CanGainRoot())
         {
             await send(new { error = "Il servizio del TAK Updater non può usare sudo (la riga CapabilityBoundingSet del servizio "
-                                   + "systemd gli toglie i privilegi). Esegui il comando a mano, da SSH sul server:  "
+                                   + "systemd gli toglie i privilegi). Per abilitarlo, una volta sola da SSH sul server:  "
+                                   + "sudo sed -i '/^CapabilityBoundingSet=/d' /etc/systemd/system/takupdater.service && sudo systemctl daemon-reload && sudo systemctl restart takupdater"
+                                   + "  — poi ricarica la pagina e reinserisci la password sudo. In alternativa esegui il comando a mano:  "
                                    + $"sudo bash -c '{payload.Replace("'", @"'\''")}'" });
             return;
         }

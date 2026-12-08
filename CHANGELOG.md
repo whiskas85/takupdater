@@ -3,6 +3,12 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.9.2] - 2026-12-08
+
+### Modificato
+- Se il servizio non può usare sudo, il messaggio indica anche il comando (da eseguire una volta sola via
+  SSH) che toglie la riga `CapabilityBoundingSet` dal servizio, così «Installa sul sistema» funziona dal sito.
+
 ## [2.9.1] - 2026-12-08
 
 ### Corretto
