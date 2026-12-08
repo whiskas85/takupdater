@@ -217,6 +217,8 @@ app.MapPost("/api/onboard/dir",      (TextDto dto) => Engine.SetOnboardDir(dto))
 app.MapGet ("/api/onboard/sections", () => Results.Json(Engine.OnboardSections()));
 app.MapGet ("/api/whatsnew",         (string? product) => Results.Json(Engine.WhatsNewList(product)));
 app.MapPost("/api/whatsnew/sync",    (string? product) => Engine.WhatsNewSyncAsync(product));
+app.MapPost("/api/whatsnew/sync-all", () => Engine.WhatsNewSyncAllAsync());
+app.MapGet ("/api/whatsnew/all",     () => Results.Json(Engine.WhatsNewAll()));
 app.MapMethods("/api/onboard/file", getHead, (HttpContext c, string section, string name, string? raw) => Engine.ServeOnboardFileAsync(c, section, name, raw is "1" or "true"));
 app.MapGet ("/api/protect/state",          (HttpContext c) => Results.Json(Engine.ProtectState(c)));
 app.MapPost("/api/protect/enable",         (HttpContext c, ProtectDto dto) => Engine.ProtectEnable(c, dto));
@@ -247,6 +249,9 @@ app.Lifetime.ApplicationStarted.Register(() =>
         ? $"https://localhost:{port}/takupdater/?token={Engine.AccessToken}"
         : $"https://localhost:{port}/takupdater/");
 });
+
+// Novità delle versioni da tak.gov: aggiornamento automatico (dopo 1 minuto, poi ogni 12 ore)
+_ = Task.Run(Engine.WhatsNewAutoLoopAsync);
 
 app.Run();
 
@@ -2334,7 +2339,7 @@ static partial class Engine
         "/api/packages", "/api/download", "/api/local", "/api/loadout/versions",
         "/api/loadout/download", "/api/loadout/delete", "/api/loadout/upload", "/api/takx", "/api/update/install", "/api/maps/sync", "/api/maps/default", "/api/install", "/api/restart",
         "/api/delete", "/api/sudo", "/api/access", "/api/dldir", "/api/onboard/dir",
-        "/api/tak", "/api/quit", "/api/diag", "/api/whatsnew/sync",
+        "/api/tak", "/api/quit", "/api/diag", "/api/whatsnew/sync", "/api/whatsnew/all",
     };
     public static bool IsRestrictedPath(string path) =>
         RestrictedPrefixes.Any(p => path.StartsWith(p, StringComparison.OrdinalIgnoreCase));
@@ -2994,6 +2999,8 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
   .mdbody h3 { font-size:.95rem; color:#cfe2ff; margin:.5rem 0 .3rem; }
   .mdbody p { margin:.4rem 0; }
   .wnbox { margin:.6rem 0; }
+  .newsta { width:100%; box-sizing:border-box; background:#0f1419; color:#e6e6e6; border:1px solid #2a3441; border-radius:8px; padding:.5rem; font-family:ui-monospace,Consolas,monospace; font-size:.8rem; }
+  .newsbar { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin:.5rem 0; }
   .wnbox > summary { cursor:pointer; color:#cfe2ff; font-weight:600; }
   .wnbox .mdbody { background:#12171e; border:1px solid #1c2530; border-radius:8px; padding:.4rem .8rem; margin-top:.4rem; max-height:420px; overflow:auto; }
   .wnbox .mdbody ul { margin:.2rem 0 .5rem 1.1rem; padding:0; }
@@ -3158,6 +3165,7 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
     <button class="navbtn" data-page="Maps">Mappe</button>
     <button class="navbtn" data-page="TakLogin">Login TAK</button>
     <button class="navbtn" data-page="Onboard">ATAK Onboarding</button>
+    <button class="navbtn" data-page="News">📰 Novità</button>
     <button class="navbtn lockbtn" id="lockBtn" style="display:none;"></button>
   </div>
   <div id="msg"></div>
@@ -3567,6 +3575,31 @@ document.getElementById('pw').addEventListener('keydown',e=>{ if(e.key==='Enter'
       <button id="takUsersRefresh" class="secondary">Aggiorna elenco</button>
       <div id="takUsers" class="muted" style="margin-top:.5rem;">—</div>
     </div>
+  </div>
+
+  <!-- PAGINA NOVITÀ (riservata): tutte le note di rilascio, pronte da copiare per un'IA -->
+  <div id="pageNews" style="display:none;">
+    <div class="card">
+      <h2>📰 Novità di tutti i software</h2>
+      <div class="muted" style="font-size:.85rem;">
+        Le note «New in X.Y.Z» di tak.gov per TAK Server, ATAK-CIV, WinTAK-CIV, TAKX-CIV e TAK Tracker, per tutte
+        le versioni. Si aggiornano da sole all'avvio dell'app e poi ogni 12 ore.
+      </div>
+      <div id="newsStatus" class="muted" style="font-size:.82rem; margin-top:.4rem;"></div>
+      <div class="newsbar"><button id="newsSync" class="secondary">🔄 Aggiorna ora da tak.gov</button><span id="newsSyncSt" class="muted" style="font-size:.82rem;"></span></div>
+    </div>
+    <div class="card">
+      <h2>🤖 Testo per l'intelligenza artificiale</h2>
+      <div class="muted" style="font-size:.85rem;">Domanda (modificabile, viene ricordata in questo browser):</div>
+      <textarea id="newsPrompt" class="newsta" rows="5"></textarea>
+      <div class="newsbar">
+        <button id="newsCopy">📋 Copia tutto (domanda + note)</button>
+        <button id="newsCopyNotes" class="secondary">Copia solo le note</button>
+        <span id="newsCopySt" class="muted" style="font-size:.82rem;"></span>
+      </div>
+      <textarea id="newsText" class="newsta" rows="14" readonly></textarea>
+    </div>
+    <div id="newsProducts"></div>
   </div>
 
   <!-- PAGINA ATAK ONBOARDING -->
@@ -4060,7 +4093,7 @@ $('file').onchange=(ev)=>{
 
 // ---- Navigazione a schede ----
 function showPage(name){
-  ['Login','Tak','Atak','Wintak','Takx','Tracker','Maps','TakLogin','Onboard'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
+  ['Login','Tak','Atak','Wintak','Takx','Tracker','Maps','TakLogin','Onboard','News'].forEach(n=> $('page'+n).style.display = (n===name?'':'none'));
   document.querySelectorAll('.navbtn').forEach(b=> b.classList.toggle('active', b.dataset.page===name));
   if(name==='Atak')     loadExisting('atak','atak-civ');
   if(name==='Wintak')   loadExisting('wintak','wintak-civ');
@@ -4070,12 +4103,13 @@ function showPage(name){
   if(name==='Maps')     loadMaps();
   if(name==='TakLogin'){ loadTakState(); loadTakGroups(); loadTakUsers(); }
   if(name==='Tak')      loadWhatsNew('tak-server', renderWnTak);
+  if(name==='News')     loadNews();
 }
 document.querySelectorAll('.navbtn[data-page]').forEach(b=> b.onclick=()=>showPage(b.dataset.page));
 
 // ---- Protezione area riservata ----
 let protect = { isProtected:false, unlocked:true };
-const RESTRICTED_PAGES = ['Login','Tak','TakLogin'];   // ATAK/WinTAK/TAKX: vista operatori libera, gestione riservata
+const RESTRICTED_PAGES = ['Login','Tak','TakLogin','News'];   // ATAK/WinTAK/TAKX: vista operatori libera, gestione riservata
 // Le azioni riservate (es. eliminazione) sono permesse solo se sbloccato o sito non protetto.
 function canModify(){ return !(protect.isProtected && !protect.unlocked); }
 async function loadProtect(){
@@ -4367,6 +4401,47 @@ function renderWnTak(){
   list.forEach((e,i)=>box.appendChild(wnDetails(e, i===0)));
   if(canModify()){ const a=document.createElement('div'); a.style.marginTop='.5rem'; a.appendChild(wnSyncButton('tak-server', renderWnTak)); box.appendChild(a); }
 }
+
+// ---- Pagina «Novità» (riservata) ----
+const NEWS_PROMPT_DEFAULT='Sono l\'amministratore di un TAK Server e dei dispositivi della mia squadra di softair (ATAK su Android, '
+  +'WinTAK e TAKX su PC, TAK Tracker). Qui sotto trovi le note di rilascio ufficiali di tak.gov per tutti i prodotti e tutte le versioni, '
+  +'con le versioni che usiamo ora. Dimmi in italiano cosa c\'è di interessante o utile per noi, cosa conviene aggiornare e in che ordine, '
+  +'e se ci sono cambiamenti che richiedono attenzione (aggiornamenti del database, compatibilità tra versioni di server e client, '
+  +'funzioni rimosse).';
+async function loadNews(){
+  const pr=$('newsPrompt'); if(!pr.value) pr.value=localStorage.getItem('newsPrompt')||NEWS_PROMPT_DEFAULT;
+  $('newsText').value='Caricamento…';
+  let j; try{ j=await (await fetch('api/whatsnew/all')).json(); }catch(e){ j={error:'richiesta non riuscita'}; }
+  if(j.error){ $('newsText').value='Errore: '+j.error; return; }
+  $('newsText').value=j.text||'';
+  const st=$('newsStatus');
+  st.textContent=j.lastAuto ? 'Ultimo aggiornamento automatico: '+new Date(j.lastAuto).toLocaleString()+(j.autoMessages&&j.autoMessages.length?' — '+j.autoMessages.join(' · '):'')
+                            : 'Aggiornamento automatico: un minuto dopo l\'avvio dell\'app, poi ogni 12 ore.';
+  const box=$('newsProducts'); box.innerHTML='';
+  (j.products||[]).forEach(p=>{
+    const c=document.createElement('div'); c.className='card';
+    const h=document.createElement('h2'); h.textContent=p.label+(p.entries.length?' ('+p.entries.length+' versioni)':''); c.appendChild(h);
+    if(!p.entries.length){ const n=document.createElement('div'); n.className='muted'; n.textContent='Nessuna novità pubblicata su tak.gov.'; c.appendChild(n); }
+    p.entries.forEach((e,i)=>c.appendChild(wnDetails(e, i===0)));
+    box.appendChild(c);
+  });
+}
+async function newsCopy(t){
+  const st=$('newsCopySt');
+  try{ await navigator.clipboard.writeText(t); }
+  catch(e){ const ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+  st.className='ok'; st.textContent='✓ Copiato ('+t.length.toLocaleString()+' caratteri): incollalo nello strumento di IA.';
+}
+$('newsPrompt').oninput=()=>localStorage.setItem('newsPrompt',$('newsPrompt').value);
+$('newsCopy').onclick=()=>newsCopy($('newsPrompt').value.trim()+'\n\n---\n\n'+$('newsText').value);
+$('newsCopyNotes').onclick=()=>newsCopy($('newsText').value);
+$('newsSync').onclick=async ()=>{
+  const b=$('newsSync'), st=$('newsSyncSt'); b.disabled=true; st.className='muted'; st.textContent='Lettura di tutte le versioni su tak.gov (può richiedere un minuto)…';
+  let j; try{ j=await (await fetch('api/whatsnew/sync-all',{method:'POST'})).json(); }catch(e){ j={ok:false}; }
+  b.disabled=false; st.className=j.ok?'ok':'err'; st.textContent=j.ok?'✓ Aggiornate':'Aggiornamento non riuscito';
+  Object.keys(wnData).forEach(k=>delete wnData[k]);
+  loadNews();
+};
 
 // ---- Schede prodotto (ATAK + WinTAK + TAKX) ----
 // ---- Schede ATAK-CIV / WinTAK / TAKX: vista operatori (+ gestione se sbloccato) ----

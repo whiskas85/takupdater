@@ -154,6 +154,8 @@ Da sbloccato, «📰 Salva le novità di tutte le versioni (tak.gov)» (schede p
 il riquadro «New in X.Y.Z» di ogni versione su tak.gov e lo salva in `~/.takupdater/whatsnew/<prodotto>/`
 (HTML ripulito: solo formattazione e link). Le schede mostrano le novità della versione scelta.
 TAK Tracker al momento non pubblica novità su tak.gov.
+Aggiornamento automatico un minuto dopo l'avvio e poi ogni 12 ore. La scheda riservata **«📰 Novità»** raccoglie tutto
+in un testo unico da copiare per uno strumento di IA (con una domanda modificabile).
 
 ## Iconset Softair
 

@@ -3,6 +3,15 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.11.0] - 2026-12-08
+
+### Aggiunto
+- Le novità delle versioni si aggiornano **da sole**: un minuto dopo l'avvio dell'app e poi ogni 12 ore,
+  per tutti i prodotti (se la sessione tak.gov è scaduta, l'app rifà l'accesso).
+- Nuova scheda riservata **«📰 Novità»**: tutte le note di rilascio di tutti i software e di tutte le versioni,
+  con le versioni in uso sul server, e un testo unico da copiare (con una domanda modificabile) per chiedere
+  a uno strumento di intelligenza artificiale cosa c'è di interessante. Pulsante «🔄 Aggiorna ora da tak.gov».
+
 ## [2.10.0] - 2026-12-08
 
 ### Aggiunto
