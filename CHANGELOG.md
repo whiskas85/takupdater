@@ -3,6 +3,14 @@
 Formato: una sezione `## [X.Y.Z] - data` per versione (la stessa del tag `vX.Y.Z`).
 L'app mostra la sezione della nuova versione come note di aggiornamento.
 
+## [2.9.1] - 2026-12-08
+
+### Corretto
+- «Installa sul sistema» e il riavvio del TAK Server, quando l'app gira come servizio systemd con
+  `CapabilityBoundingSet` ristretto, non fanno più andare in errore sudo («could not restore to saved
+  user id»): l'app riconosce che sudo non può funzionare e mostra il comando da eseguire a mano via SSH.
+- Il comando mostrato indica correttamente che tutta la riga gira come root (`sudo bash -c '…'`).
+
 ## [2.9.0] - 2026-12-01
 
 ### Aggiunto

@@ -1851,11 +1851,33 @@ static partial class Engine
         };
     }
 
+    // CAP_SETUID (bit 7) nel bounding set del processo: senza, nemmeno sudo può diventare root.
+    static bool CanGainRoot()
+    {
+        try
+        {
+            var l = File.ReadLines("/proc/self/status").FirstOrDefault(x => x.StartsWith("CapBnd:"));
+            if (l is null) return true;
+            var bnd = Convert.ToUInt64(l["CapBnd:".Length..].Trim(), 16);
+            return (bnd & (1UL << 7)) != 0;
+        }
+        catch { return true; }
+    }
+
     // Esegue un comando shell come root (diretto se root, altrimenti sudo -S con password
     // da stdin) e ne trasmette l'output riga per riga in SSE.
     static async Task RunShellAsync(Func<object, Task> send, string payload)
     {
         var root = Environment.IsPrivilegedProcess;
+        // Servizio systemd con CapabilityBoundingSet ristretto: sudo non può diventare root
+        // (sudo-rs: «could not restore to saved user id»). Inutile provarci: spiega cosa fare.
+        if (!root && OperatingSystem.IsLinux() && !CanGainRoot())
+        {
+            await send(new { error = "Il servizio del TAK Updater non può usare sudo (la riga CapabilityBoundingSet del servizio "
+                                   + "systemd gli toglie i privilegi). Esegui il comando a mano, da SSH sul server:  "
+                                   + $"sudo bash -c '{payload.Replace("'", @"'\''")}'" });
+            return;
+        }
         if (!root && _sudoPw is null && !OperatingSystem.IsWindows())
         {
             await send(new { error = "Permessi insufficienti: inserisci la password sudo nel pannello, "
@@ -1863,7 +1885,7 @@ static partial class Engine
             return;
         }
 
-        await send(new { line = (root || OperatingSystem.IsWindows() ? "$ " : "$ sudo ") + payload });
+        await send(new { line = root || OperatingSystem.IsWindows() ? "$ " + payload : $"$ sudo bash -c '{payload}'" });
         var wrapped   = $"({payload}) 2>&1";
         var needStdin = !OperatingSystem.IsWindows() && !root;
         try
